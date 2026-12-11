@@ -58,7 +58,7 @@ Point center(const std::vector<Point> &sinks, double r) {
 
 void linear_planar_dme_sub(std::vector<Point> &S_prime, const Point &P_S_prime,
                            std::vector<Point> &tree_points) {
-  if (S_prime.size() == 1)
+  if (S_prime.size() <= 1) // FIX: was == 1; an empty list fell through to radius()/center() -> UB
     return;
   // cout<<"DME SUB"<<endl;
   double r_prime = radius(S_prime);
@@ -160,6 +160,11 @@ void linear_planar_dme_sub(std::vector<Point> &S_prime, const Point &P_S_prime,
 
 std::vector<Point> linear_planar_dme(std::vector<Point> &sinks,
                                      const Point &clk_location = {-1, -1}) {
+  // FIX: empty candidate lists used to reach radius()/center() -> UB.
+  if (sinks.empty()) {
+    cerr << "linear_planar_dme: empty sink list." << endl;
+    return {};
+  }
   cout << "clock location dme: (" << clk_location.x << ", " << clk_location.y
        << ")" << endl;
   double r = radius(sinks);
@@ -192,14 +197,62 @@ std::vector<Point> linear_planar_dme(std::vector<Point> &sinks,
   return tree_points;
 }
 
+// ===================== FIX: ZeroSkewMerge helpers =====================
+// These helpers replace ~90% duplicated code that appeared three times
+// inside ZeroSkewMerge(), and centralize the layout bounds checks that the
+// original code applied inconsistently (lower-only, no upper bound).
+bool pointInBounds(const Point &p) {
+  return p.x >= 0 && p.y >= 0 && p.x <= layout.width && p.y <= layout.height;
+}
+
+// Fallback merging point used when no candidate survives filtering.
+Point fallbackMergePoint(double x1, double y1, double x2, double y2) {
+  double mx = min(max(round((x1 + x2) / 2.0), 0.0), (double)layout.width);
+  double my = min(max(round((y1 + y2) / 2.0), 0.0), (double)layout.height);
+  return Point(mx, my);
+}
+
+// Assign computed DME merging points to the parent/ancestor chain.
+void placeMergePointsOnAncestors(Node *root, Node *node1, Node *node2,
+                                 const std::vector<Point> &mergingPoints) {
+  Node *parent = findLCA(root, node1->id, node2->id);
+  if (parent == nullptr) {
+    cerr << "placeMergePointsOnAncestors: LCA of " << node1->id << " and "
+         << node2->id << " not found." << endl;
+    return;
+  }
+  std::vector<Node *> ancestors;
+  Node *current = parent;
+  while (current != nullptr) {
+    ancestors.push_back(current);
+    if (current == root)
+      break;
+    current = findLCA(root, current->id, root->id);
+  }
+  for (size_t i = 0; i < min(mergingPoints.size(), ancestors.size()); ++i) {
+    Point roundedPoint = roundCoordinates(mergingPoints[i]);
+    Point freePoint = findNearestFreePoint(root, roundedPoint);
+    ancestors[i]->x = freePoint.x;
+    ancestors[i]->y = freePoint.y;
+    ancestors[i]->z = node1->z;
+    ancestors[i]->node_type = "Merging Point";
+  }
+}
+
 double ZeroSkewMerge(Node *root, int id1, int id2) {
   // Use global variables for resistance and capacitance per unit length
   const double resistancePerUnitLength = wireUnits.resistance;
   const double capacitancePerUnitLength = wireUnits.capacitance;
-  Node *parent = findLCA(root, id1, id2);
-  cout << "Parent: " << parent->id << endl;
   Node *node1 = findNodeById(root, id1);
   Node *node2 = findNodeById(root, id2);
+  Node *parent = findLCA(root, id1, id2);
+  // FIX: the old code dereferenced parent->id / node1->x without checks.
+  if (node1 == nullptr || node2 == nullptr || parent == nullptr) {
+    cerr << "ZeroSkewMerge: could not find node " << id1 << ", " << id2
+         << " or their LCA." << endl;
+    return -1.0;
+  }
+  cout << "Parent: " << parent->id << endl;
   // double delaySegment1 =
   //    getNodeDelay(root, parent->id) - getNodeDelay(root, id1);
   // double delaySegment2 =
@@ -269,7 +322,9 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
     vector<Point> solutions1, solutions2;
     cout << "Valid solutions for point 1 are:\n";
     for (const Point &point : points1) {
-      if (point.x == x1 && point.x >= 0 && point.y >= 0) {
+      // FIX: candidates were restricted to the sink's column (point.x == x1)
+      // and had no upper-bounds check; now any in-bounds candidate is kept.
+      if (pointInBounds(point)) {
         solutions1.push_back(point);
       }
     }
@@ -279,7 +334,8 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
     cout << endl;
     cout << "Valid solutions for point 2 are:\n";
     for (const Point &point : points2) {
-      if (point.x == x2 && point.x >= 0 && point.y >= 0) {
+      // FIX: see note above; keep every in-bounds candidate.
+      if (pointInBounds(point)) {
         solutions2.push_back(point);
       }
     }
@@ -293,30 +349,19 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
     // Append elements from the second vector to the new vector
     solutions = filterPoints(solutions, 1.5);
     solutions.insert(solutions.end(), solutions2.begin(), solutions2.end());
+    // FIX: if filtering removed every candidate, the old code handed an empty
+    // list to linear_planar_dme() (UB) or left merge points unassigned.
+    if (solutions.empty()) {
+      cout << "Warning: no valid merging points in range; using subtree midpoint."
+           << endl;
+      solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
+    }
     // Call linear_planar_dme and get all merging points
     vector<Point> mergingPoints = linear_planar_dme(solutions);
 
-    // Find the parent node and its ancestors
-    Node *parent = findLCA(root, id1, id2);
-    vector<Node *> ancestors;
-    Node *current = parent;
-    while (current != nullptr) {
-      ancestors.push_back(current);
-      current = findLCA(root, current->id, root->id);
-      if (current == root)
-        break;
-    }
-
-    // Assign merging points to parent and ancestors
-    for (size_t i = 0; i < min(mergingPoints.size(), ancestors.size()); ++i) {
-      Point roundedPoint = roundCoordinates(mergingPoints[i]);
-      // Find nearest free point
-      Point freePoint = findNearestFreePoint(root, roundedPoint);
-      ancestors[i]->x = freePoint.x;
-      ancestors[i]->y = freePoint.y;
-      ancestors[i]->z = node1->z;
-      ancestors[i]->node_type = "Merging Point";
-    }
+    // FIX: deduplicated (was identical to the two copies in the extension
+    // branches); now a single helper with an LCA null check.
+    placeMergePointsOnAncestors(root, node1, node2, mergingPoints);
 
     return mergingPointX *
            lengthOfWire; // length for sink 1 = l*x, length for sink 2 = l*(1-x)
@@ -345,10 +390,16 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         // Calculate required buffer delay to equalize delays
         double requiredBufferDelay = delayDifference;
         // Update parent node to include buffer
-        // parent->isBuffered = true;
+        // FIX: isBuffered used to stay commented out and bufferDelay was
+        // never read by depthFirstDelay(), so the buffer was dead code: the
+        // log claimed a buffer was added but the tree silently lost its
+        // zero-skew guarantee at this merge. Both are now wired in.
+        parent->isBuffered = true;
         parent->bufferDelay = requiredBufferDelay;
         parent->resistance = bufferUnits.outputResistance;
-        parent->capacitance = bufferUnits.inputCapacitance;
+        // FIX: removed the 'parent->capacitance = bufferUnits.inputCapacitance;'
+        // overwrite here; depthFirstCapacitance() now models the buffer load
+        // (buffer input cap + the subtree it drives) in one place.
         //  Add buffer delay to the path
         // parent->elmoreDelay = requiredBufferDelay;
         // parent->elmoreDelay += bufferUnits.intrinsicDelay;
@@ -358,7 +409,7 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         extension = 0;
         lPrime = lengthOfWire;
         cout << "Buffer with delay " << requiredBufferDelay
-             << "fs inserted at merging point, length will not be extended"
+             << "ps inserted at merging point, length will not be extended"  // FIX: units (ps, per structures.hpp)
              << endl;
       }
       cout << "lPrime rounded = " << round(lPrime) << endl;
@@ -371,6 +422,12 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         cout << "(" << point.x << ", " << point.y << ")\n";
       }
       cout << endl;
+      // FIX: same empty-candidate guard as the in-range branch.
+      if (solutions.empty()) {
+        cout << "Warning: no valid merging points while extending; using subtree midpoint."
+             << endl;
+        solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
+      }
       cout << "Valid solution(s) rooted at subtree 2 are:\n";
       for (const Point &point : points) {
         if (point.x == x2 && point.x >= 0 && point.y >= 0 &&
@@ -385,27 +442,8 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
       // Call linear_planar_dme and get all merging points
       vector<Point> mergingPoints = linear_planar_dme(solutions);
 
-      // Find the parent node and its ancestors
-      Node *parent = findLCA(root, id1, id2);
-      vector<Node *> ancestors;
-      Node *current = parent;
-      while (current != nullptr) {
-        ancestors.push_back(current);
-        current = findLCA(root, current->id, root->id);
-        if (current == root)
-          break;
-      }
-
-      // Assign merging points to parent and ancestors
-      for (size_t i = 0; i < min(mergingPoints.size(), ancestors.size()); ++i) {
-        Point roundedPoint = roundCoordinates(mergingPoints[i]);
-        // Find nearest free point
-        Point freePoint = findNearestFreePoint(root, roundedPoint);
-        ancestors[i]->x = freePoint.x;
-        ancestors[i]->y = freePoint.y;
-        ancestors[i]->z = node1->z;
-        ancestors[i]->node_type = "Merging Point";
-      }
+      // FIX: deduplicated; see helper above.
+      placeMergePointsOnAncestors(root, node1, node2, mergingPoints);
 
     } else {
       vector<Point> solutions;
@@ -430,10 +468,16 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         // Calculate required buffer delay to equalize delays
         double requiredBufferDelay = delayDifference;
         // Update parent node to include buffer
-        // parent->isBuffered = true;
+        // FIX: isBuffered used to stay commented out and bufferDelay was
+        // never read by depthFirstDelay(), so the buffer was dead code: the
+        // log claimed a buffer was added but the tree silently lost its
+        // zero-skew guarantee at this merge. Both are now wired in.
+        parent->isBuffered = true;
         parent->bufferDelay = requiredBufferDelay;
         parent->resistance = bufferUnits.outputResistance;
-        parent->capacitance = bufferUnits.inputCapacitance;
+        // FIX: removed the 'parent->capacitance = bufferUnits.inputCapacitance;'
+        // overwrite here; depthFirstCapacitance() now models the buffer load
+        // (buffer input cap + the subtree it drives) in one place.
         //  Add buffer delay to the path
         // parent->elmoreDelay = requiredBufferDelay;
         // parent->elmoreDelay += bufferUnits.intrinsicDelay;
@@ -443,7 +487,7 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         extension = 0;
         lPrime = lengthOfWire;
         cout << "Buffer with delay " << requiredBufferDelay
-             << "fs inserted at merging point, length will not be extended"
+             << "ps inserted at merging point, length will not be extended"  // FIX: units (ps, per structures.hpp)
              << endl;
       }
       cout << "lPrime rounded = " << round(lPrime) << endl;
@@ -456,6 +500,12 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         cout << "(" << point.x << ", " << point.y << ")\n";
       }
       cout << endl;
+      // FIX: same empty-candidate guard as the in-range branch.
+      if (solutions.empty()) {
+        cout << "Warning: no valid merging points while extending; using subtree midpoint."
+             << endl;
+        solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
+      }
       cout << "Valid solution(s) rooted at subtree 1 are:\n";
       for (const Point &point : points) {
         if (point.x == x1 && point.x >= 0 && point.y >= 0 &&
@@ -471,27 +521,8 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
       // Call linear_planar_dme and get all merging points
       vector<Point> mergingPoints = linear_planar_dme(solutions);
 
-      // Find the parent node and its ancestors
-      Node *parent = findLCA(root, id1, id2);
-      vector<Node *> ancestors;
-      Node *current = parent;
-      while (current != nullptr) {
-        ancestors.push_back(current);
-        current = findLCA(root, current->id, root->id);
-        if (current == root)
-          break;
-      }
-
-      // Assign merging points to parent and ancestors
-      for (size_t i = 0; i < min(mergingPoints.size(), ancestors.size()); ++i) {
-        Point roundedPoint = roundCoordinates(mergingPoints[i]);
-        // Find nearest free point
-        Point freePoint = findNearestFreePoint(root, roundedPoint);
-        ancestors[i]->x = freePoint.x;
-        ancestors[i]->y = freePoint.y;
-        ancestors[i]->z = node1->z;
-        ancestors[i]->node_type = "Merging Point";
-      }
+      // FIX: deduplicated; see helper above.
+      placeMergePointsOnAncestors(root, node1, node2, mergingPoints);
     }
     cout << endl;
     return lPrime;

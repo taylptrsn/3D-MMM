@@ -34,6 +34,10 @@ struct ClockSource {
 struct Point {
   double x, y;
   int clusterId; // -1 for noise, 0 for unvisited, >0 for cluster IDs
+  // Default-initialized so brace construction can never leave clusterId
+  // indeterminate (PointComparator sorts by it -> UB otherwise).
+  Point(double x_ = 0, double y_ = 0, int cluster_ = 0)
+      : x(x_), y(y_), clusterId(cluster_) {}
 };
 
 struct Sink {

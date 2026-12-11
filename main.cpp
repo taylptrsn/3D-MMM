@@ -5,7 +5,11 @@
 #include "tree.hpp"
 #include "utilities.hpp"
 #include <chrono>
+#include <cstdlib>  // FIX: atoi() below
+#include <ctime>    // FIX: localtime() - was only compiling via transitive includes
 #include <iomanip>
+#include <sstream>  // FIX: std::stringstream on line 28 - the original file does
+                    // NOT compile with modern libc++ without this include
 
 /* TODO
 - Unit Conversion at Data read-in
@@ -19,8 +23,11 @@ may cause it to throw an error or infinite loop!
 
 using namespace std;
 
-int main() {
-  cleanupPreviousFiles();
+int main(int argc, char **argv) {
+  // FIX: input file and bound were hardcoded; now configurable:
+  //   ./mmm [inputFile] [bound]
+  string inputFile = (argc > 1) ? argv[1] : "benchmark10.txt";
+  int bound = (argc > 2) ? atoi(argv[2]) : 150;
   auto start = std::chrono::high_resolution_clock::now();
   // Create log file with timestamp
   auto now = std::chrono::system_clock::now();
@@ -36,12 +43,29 @@ int main() {
   // Redirect cout to the log file
   std::streambuf *coutBuf = std::cout.rdbuf();
   std::cout.rdbuf(logFile.rdbuf());
-  int bound = 150; // Inserts Bound+1 MIVs per tier, Bound MIVs + 1 MIV for the
-                   // unclustered sinks, total MIVs inserted = (Bound * Tier)
+  // bound: Inserts Bound+1 MIVs per tier, Bound MIVs + 1 MIV for the
+  //        unclustered sinks, total MIVs inserted = (Bound * Tier)
   int idealSum = 0;
   int subtreeTotalSum = 0;
-  parseInput("benchmark10.txt");
+  parseInput(inputFile);
   displayParsedData();
+  // FIX: a sinkless design used to hit undefined behaviour in
+  // calculateMedianX/Y (empty-vector indexing) inside displayParsedData().
+  // The helpers are guarded now; fail fast here with a clear message
+  // instead of silently synthesizing an empty design.
+  if (sinks.empty()) {
+    const string msg =
+        "Error: input file contains no sinks - nothing to synthesize.";
+    cout << msg << endl;
+    cerr << msg << endl;
+    return 1;
+  }
+  // FIX: cleanup used to run BEFORE parsing with a hardcoded z-range of 1..10,
+  // so designs with more tiers left stale files behind (outputs are appended).
+  int maxZ = 0;
+  for (const auto &sink : sinks)
+    maxZ = max(maxZ, sink.z);
+  cleanupPreviousFiles(maxZ);
   // Separate sinks by their z-coordinate
   map<int, vector<Sink>> sinksByZ;
   std::map<int, std::vector<Sink>> tierMIVSinks;
@@ -80,7 +104,7 @@ int main() {
     //  Create subtrees for each cluster
     std::vector<Node *> clusterRoots = createClusterSubtrees(root);
     printNodesByClusterId(root);
-    calculateClusterMidpoints(root);
+    // FIX: removed the duplicate calculateClusterMidpoints(root) call here
     // Print each subtree using printTree function
     for (Node *subtreeRoot : clusterRoots) {
       std::cout << "Printing subtree with Cluster ID: "
@@ -105,6 +129,9 @@ int main() {
       rootSink.x = zeroSkewSubtree->x;
       rootSink.y = zeroSkewSubtree->y;
       rootSink.z = z;
+      // FIX: tsvUnits.capacitance was parsed and printed but never applied,
+      // so MIVs propagated to the next tier carried zero capacitive load.
+      rootSink.inputCapacitance = tsvUnits.capacitance;
       rootSink.delay = zeroSkewSubtree->elmoreDelay;
       rootSink.cluster_id = zeroSkewSubtree->cluster_id;
       rootSink.sink_type = "MIV";
@@ -125,6 +152,12 @@ int main() {
            << " to tier " << z << " file" << endl;
       deleteTree(zeroSkewSubtree); // Clean up after exporting
     }
+
+    // FIX: the "ClusterRoot" wrapper nodes allocated by createClusterSubtrees()
+    // used to leak here; deleteClusterWrapper() frees only the wrappers and
+    // leaves the original tree nodes (owned by root) alone.
+    for (Node *subtreeRoot : clusterRoots)
+      deleteClusterWrapper(subtreeRoot);
 
     cout << "Completed exporting all subtrees for tier " << z << " to "
          << tierFilename << endl;

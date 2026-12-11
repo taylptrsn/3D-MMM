@@ -2,9 +2,14 @@ import random
 
 
 def generate_unique_coordinates(num_sinks, max_x, max_y):
-    x_coordinates = random.sample(range(max_x + 1), num_sinks)
-    y_coordinates = random.sample(range(max_y + 1), num_sinks)
-    return list(zip(x_coordinates, y_coordinates))
+    # FIX: x and y used to be sampled INDEPENDENTLY, so two sinks could end up
+    # at the same (x, y). The C++ partitioner (AbsTreeGen3D) cannot split
+    # coincident points and the original code could recurse forever / throw on
+    # such input. Sample unique (x, y) PAIRS from the grid instead.
+    if num_sinks > (max_x + 1) * (max_y + 1):
+        raise ValueError("more sinks than grid positions")
+    pairs = [(x, y) for x in range(max_x + 1) for y in range(max_y + 1)]
+    return random.sample(pairs, num_sinks)
 
 
 def generate_sinks(num_sinks, max_x, max_y, max_z):
@@ -12,7 +17,10 @@ def generate_sinks(num_sinks, max_x, max_y, max_z):
     sinks = []
     for x, y in coordinates:
         z = random.randint(1, max_z)
-        capacitance = round(random.uniform(0.1, 10000), 2)
+        # FIX: 0.1-10000 fF spans an unrealistically wide range and the
+        # upper end dwarfs every other capacitance in the design;
+        # benchmarks use ~0.1-0.5 fF per sink.
+        capacitance = round(random.uniform(0.1, 0.5), 2)
         sinks.append((x, y, z, capacitance))
     return sinks
 

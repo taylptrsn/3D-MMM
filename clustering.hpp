@@ -27,6 +27,9 @@ void expandCluster(std::vector<Point> &points, int P,
   for (size_t i = 0; i < neighbors.size(); ++i) {
     int neighborIndex = neighbors[i];
     if (points[neighborIndex].clusterId == -1) {
+      // Noise points may be absorbed as border points of a core point's
+      // cluster (standard DBSCAN behavior). This branch was dead code until
+      // dbscan() actually marked noise as -1 (see FIX below).
       points[neighborIndex].clusterId = clusterId;
     }
     if (points[neighborIndex].clusterId == 0) {
@@ -50,8 +53,13 @@ void dbscan(std::vector<Point> &points, double eps, int minPts, int bound) {
     }
 
     std::vector<int> neighbors = regionQuery(points, i, eps);
-    if (neighbors.size() < minPts) {
-      points[i].clusterId = 0; // Mark as unclustered instead of -1
+    if ((int)neighbors.size() < minPts) {
+      // FIX: noise must be marked -1, per the sentinel convention documented
+      // in structures.hpp (-1 = noise, 0 = unvisited/unclustered). It used to
+      // be 0, which made noise indistinguishable from "demoted to unclustered"
+      // points, and caused createClusterSubtrees() in tree.hpp (which filters
+      // on != -1) to silently treat noise as a real cluster.
+      points[i].clusterId = -1;
     } else {
       ++clusterId;
       expandCluster(points, i, neighbors, clusterId, eps, minPts);

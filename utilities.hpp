@@ -10,6 +10,8 @@
 #include <fstream>      // for file operations
 #include <map>
 #include <set>
+#include <cstdio>   // FIX: remove() is used below
+#include <stdexcept> // FIX: runtime_error is thrown by the empty-input guards
 using namespace std;
 
 // Utility Functions
@@ -60,6 +62,12 @@ vector<Point> filterPoints(const vector<Point> &points, double minDistance) {
 
 // Function to calculate the median of x coordinates
 int calculateMedianX(const vector<Sink> &sinks) {
+  // FIX: empty input used to fall into the even-count branch and index
+  // xCoordinates[(size_t)0 - 1] - undefined behavior. The min/max helpers
+  // below already throw on empty input; be consistent.
+  if (sinks.empty()) {
+    throw runtime_error("No sinks available to determine median X.");
+  }
   vector<int> xCoordinates;
   xCoordinates.reserve(sinks.size()); // Pre-allocate for efficiency
   for (const auto &sink : sinks) {
@@ -77,6 +85,10 @@ int calculateMedianX(const vector<Sink> &sinks) {
 }
 // Function to calculate the median of y coordinates
 int calculateMedianY(const vector<Sink> &sinks) {
+  // FIX: empty-input guard, same as calculateMedianX above.
+  if (sinks.empty()) {
+    throw runtime_error("No sinks available to determine median Y.");
+  }
   vector<int> yCoordinates;
   yCoordinates.reserve(sinks.size()); // Pre-allocate for efficiency
   for (const auto &sink : sinks) {
@@ -177,9 +189,12 @@ int getMaxZ(const vector<Sink> &sinks) {
   return maxZ;
 }
 
-void cleanupPreviousFiles() {
+// FIX: the z-range used to be hardcoded to 1..10. Designs with more tiers
+// left stale output files behind, and the exporters open those files in
+// append mode, so results from a previous run would silently mix in.
+void cleanupPreviousFiles(int maxZ) {
   // Delete DBSCAN results files
-  for (int z = 1; z <= 10; z++) {
+  for (int z = 1; z <= maxZ; z++) {
     string dbscan_file = "dbscan_results_z_" + to_string(z) + ".csv";
     string zeroskew_file =
         "zeroskew_points_and_lines_z_" + to_string(z) + ".txt";
@@ -305,6 +320,15 @@ void displayParsedData() {
          << endl;
   }
   cout << endl;
+  // FIX: guard empty input. calculateMedianX/Y now throw on an empty vector
+  // (they used to index it out of bounds), and main() rejects sinkless
+  // designs before synthesis; this guard keeps the function safe to call
+  // directly (e.g. from unit tests) and prints a clean summary instead.
+  if (sinks.empty()) {
+    cout << "Median of x coordinates: n/a (no sinks given)" << endl;
+    cout << "Median of y coordinates: n/a (no sinks given)" << endl;
+    return;
+  }
   cout << "Median of x coordinates: " << calculateMedianX(sinks) << endl;
   cout << "Median of y coordinates: " << calculateMedianY(sinks) << endl;
 }

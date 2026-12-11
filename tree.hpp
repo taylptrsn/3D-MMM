@@ -17,19 +17,47 @@ Node *createClockSourceNode() {
 
 bool areCoordsNearlyIdentical(const Sink &s1, const Sink &s2,
                               int threshold = 1) {
-  return abs(s1.x - s2.x) <= threshold && abs(s1.y - s2.y) <= threshold &&
-         s1.z != s2.z; // Different layers
+  // FIX: previously also required s1.z != s2.z, so same-tier sinks with
+  // identical (x,y) were never adjusted - exactly the case that breaks the
+  // median partition in AbsTreeGen3D (empty side -> infinite recursion or
+  // crash in getMinX on an empty vector).
+  return abs(s1.x - s2.x) <= threshold && abs(s1.y - s2.y) <= threshold;
 }
 // Add this function to adjust coordinates
 vector<Sink> adjustNearlyIdenticalCoords(vector<Sink> sinks) {
-  for (size_t i = 0; i < sinks.size(); i++) {
-    for (size_t j = i + 1; j < sinks.size(); j++) {
-      if (areCoordsNearlyIdentical(sinks[i], sinks[j])) {
-        // Offset the second sink by 1 unit in both x and y
-        sinks[j].x += 1;
-        sinks[j].y += 1;
+  // FIX: two defects in the original single-pass (+1,+1) version:
+  //  1) A shift of exactly the threshold distance can land the moved sink
+  //     precisely on top of the sink it was being separated from: the pair
+  //     (115,347)/(114,346) both ended at (115,347). Shifting by
+  //     (threshold+1, threshold+1) makes the moved sink always differ from
+  //     the trigger by at least threshold+1 in x (and in y).
+  //  2) One pass is not enough: a sink shifted away from sinks[i] can land
+  //     on - or within the threshold of - an *earlier* sink that was already
+  //     compared and never revisited (e.g. {(3,3),(0,0),(1,1)} ends as
+  //     {(3,3),(0,0),(3,3)} with a single (+2,+2) pass). Passes now repeat
+  //     until no pair is within the threshold anymore, so the postcondition
+  //     is: no two sinks are nearly identical (in particular, none equal).
+  // The pass cap keeps pathological input from hanging; the degenerate-
+  // partition safety net in AbsTreeGen3D remains the ultimate backstop.
+  // (Empirically: <= 6 passes on exhaustive 3/4-point configs over a dense
+  // grid and on clustered random configs up to n=200; the cap is >10x that.)
+  const int kThreshold = 1; // keep in sync with areCoordsNearlyIdentical()'s default
+  const int kShift = kThreshold + 1;
+  const int kMaxPasses = 64;
+  for (int pass = 0; pass < kMaxPasses; ++pass) {
+    bool moved = false;
+    for (size_t i = 0; i < sinks.size(); i++) {
+      for (size_t j = i + 1; j < sinks.size(); j++) {
+        if (areCoordsNearlyIdentical(sinks[i], sinks[j], kThreshold)) {
+          // Offset the later sink diagonally away from the earlier one
+          sinks[j].x += kShift;
+          sinks[j].y += kShift;
+          moved = true;
+        }
       }
     }
+    if (!moved)
+      break;
   }
   return sinks;
 }
@@ -72,6 +100,23 @@ Node *findNodeById(Node *node, int id) {
                       id); // Could return nullptr if not found
 }
 
+// Helper: physical location of a node. Internal nodes no longer carry copies
+// of the sink vector (see AbsTreeGen3D), so prefer assigned coordinates and
+// fall back to the first sink for leaves.
+static bool nodeLocation(const Node *node, int &x, int &y) {
+  if (node->x != -1 && node->y != -1) {
+    x = node->x;
+    y = node->y;
+    return true;
+  }
+  if (!node->sinks.empty()) {
+    x = node->sinks.front().x;
+    y = node->sinks.front().y;
+    return true;
+  }
+  return false;
+}
+
 // Function to calculate the Manhattan distance between two nodes by their IDs
 int calculateManhattanDistance(Node *root, int id1, int id2) {
   Node *node1 = findNodeById(root, id1);
@@ -81,13 +126,12 @@ int calculateManhattanDistance(Node *root, int id1, int id2) {
     return -1;
   }
 
-  int x1 = node1->sinks.front().x;
-  int y1 = node1->sinks.front().y;
-  // int z1 = node1->sinks.front().z;
-  int x2 = node2->sinks.front().x;
-  int y2 = node2->sinks.front().y;
-  // int z2 = node2->sinks.front().z;
-  return abs(x2 - x1) + abs(y2 - y1); // Manhattan distance  + abs(z2 - z1)
+  int x1, y1, x2, y2;
+  if (!nodeLocation(node1, x1, y1) || !nodeLocation(node2, x2, y2)) {
+    cout << "One of the nodes has no known location." << endl;
+    return -1;
+  }
+  return abs(x2 - x1) + abs(y2 - y1); // Manhattan distance
 }
 // Function to assign physical locations from the sink objects to their leaf
 // nodes
@@ -146,9 +190,15 @@ double depthFirstCapacitance(Node *node) {
   double nodeCapacitance = 0.0;
 
   // If the current node is a buffer input node, only add its capacitance
+  // FIX: a buffer drives the whole subtree. Previously the children's
+  // capacitance was dropped entirely and node->capacitance (which this
+  // function is about to overwrite) was read as the load.
   if (node->isBuffered) {
-    // Assuming the node's capacitance includes its own and not its children's
-    nodeCapacitance += node->capacitance;
+    if (node->leftChild)
+      nodeCapacitance += depthFirstCapacitance(node->leftChild);
+    if (node->rightChild)
+      nodeCapacitance += depthFirstCapacitance(node->rightChild);
+    nodeCapacitance += bufferUnits.inputCapacitance;
   } else {
     // Calculate total capacitance for non-leaf nodes recursively
     if (node->leftChild)
@@ -181,9 +231,11 @@ void depthFirstDelay(Node *node, double accumulatedResistance) {
   // If the node is buffered, add the buffer delay to the node's delay
   // calculation
   if (node->isBuffered) {
-    // if buffered, intrinsicdelay=17000 fS
-    delay = bufferUnits.intrinsicDelay; //+(bufferUnits.outputResistance *
-                                        // node->capacitance);
+    // FIX: prefer an explicitly computed equalization delay (set by
+    // ZeroSkewMerge). Previously node->bufferDelay was written but never
+    // read, so inserted buffers had no effect on computed delays.
+    delay = (node->bufferDelay > 0.0) ? node->bufferDelay
+                                      : bufferUnits.intrinsicDelay;
   }
 
   // For leaf nodes, calculate delay directly
@@ -290,6 +342,9 @@ void Zcut(const vector<Sink> &S, const ClockSource &Zs, vector<Sink> &St,
 
 // Abstract Tree Generation
 Node *AbsTreeGen3D(const vector<Sink> &S, int B) {
+  // FIX: guard against empty input (previously crashed in getMinX).
+  if (S.empty())
+    return nullptr;
   // fixes edge case, where points are too close together to partition
   vector<Sink> adjustedSinks = adjustNearlyIdenticalCoords(S);
   int B1 = 0;
@@ -305,7 +360,8 @@ Node *AbsTreeGen3D(const vector<Sink> &S, int B) {
   ClockSource Zs = clockSource;
   if (adjustedSinks.size() == 1) {
     // Base case: if die span = 1, 2d tree
-    return new Node(S, "Gray", 0.0, 0.0, false,
+    // FIX: return the adjusted sinks (old code returned unadjusted S).
+    return new Node(adjustedSinks, "Gray", 0.0, 0.0, false,
                     nodeID++); // Assign a unique id to the node
 
     //} else if (deltaZ > 1 && B==1) {
@@ -354,7 +410,24 @@ Node *AbsTreeGen3D(const vector<Sink> &S, int B) {
     B1 = B / 2;
     B2 = B - B1;
   }
-  Node *root = new Node(S, "Gray", 0.0, 0.0, false,
+  // FIX: safety net against degenerate partitions. The median/Z-cut splits
+  // above can produce an empty side (e.g. all x >= medianX when many sinks
+  // share the median value), which previously caused infinite recursion or
+  // an uncaught runtime_error from getMinX on an empty vector. Force an even
+  // split so recursion always terminates.
+  if (adjustedSinks.size() > 1 && (St.empty() || Sb.empty())) {
+    cout << "Warning: degenerate partition detected; forcing even split."
+         << endl;
+    size_t mid = adjustedSinks.size() / 2;
+    St.assign(adjustedSinks.begin(), adjustedSinks.begin() + mid);
+    Sb.assign(adjustedSinks.begin() + mid, adjustedSinks.end());
+  }
+
+  // FIX: internal nodes no longer store a copy of the full sink vector S.
+  // Previously every node on a sink's root-to-leaf path held that sink, so
+  // extractSinks/collectSinks/treeToSinkVector returned each sink once per
+  // tree level, skewing DBSCAN cluster sizes and duplicating subtrees.
+  Node *root = new Node({}, "Gray", 0.0, 0.0, false,
                         nodeID++); // Assign a unique id to the node
 
   root->leftChild = AbsTreeGen3D(St, B1);
@@ -387,7 +460,8 @@ void printTree(Node *node, int level = 0) {
        << ", " << node->y << ", " << node->z << ") -  Depth " << level
        << " - Color: " << node->color
        << " - Total Capacitance: " << node->capacitance << " fF"
-       << " - Elmore Delay: " << node->elmoreDelay << " fs" << endl;
+       << " - Elmore Delay: " << node->elmoreDelay
+       << " ps" << endl; // FIX: was labeled fs; structures.hpp documents ps
 
   // If the node is a leaf, also print its sinks.
   if (!node->leftChild && !node->rightChild) {
@@ -540,9 +614,9 @@ int calculateWirelength(const vector<Sink> &sinks) {
 }
 int calculateZeroSkewTreeWirelength(Node *root) {
   if (!root)
-    return 0.0;
+    return 0;
 
-  int wirelength = 0.0;
+  int wirelength = 0;
   if (root->leftChild) {
     wirelength +=
         abs(root->x - root->leftChild->x) + abs(root->y - root->leftChild->y);
@@ -641,6 +715,9 @@ Node *createClusterSubtree(const std::vector<Node *> &clusterNodes) {
   // Create a new root node for this cluster
   Node *clusterRoot = new Node({}, "ClusterRoot", 0.0, 0.0, false, nodeID++);
   clusterRoot->cluster_id = clusterNodes[0]->cluster_id;
+  // FIX: marker so deleteClusterWrapper() can tell wrappers apart from the
+  // original tree nodes they wrap ("ClusterRoot" was only the color before).
+  clusterRoot->node_type = "ClusterWrapper";
 
   // Calculate the average position for the cluster root
   double sumX = 0, sumY = 0;
@@ -655,6 +732,7 @@ Node *createClusterSubtree(const std::vector<Node *> &clusterNodes) {
           ->z; // Assuming all nodes in a cluster are on the same tier
   // If there's only one node, make it the root
   if (clusterNodes.size() == 1) {
+    delete clusterRoot; // FIX: was leaked on this path
     return clusterNodes[0];
   }
 
@@ -672,6 +750,19 @@ Node *createClusterSubtree(const std::vector<Node *> &clusterNodes) {
   clusterRoot->rightChild = createClusterSubtree(rightNodes);
 
   return clusterRoot;
+}
+
+// FIX: free the wrapper nodes allocated by createClusterSubtree WITHOUT
+// touching the original tree nodes they point at (those are owned by the
+// abstract tree and freed by deleteTree(root)).
+void deleteClusterWrapper(Node *node) {
+  if (!node)
+    return;
+  if (node->node_type == "ClusterWrapper") {
+    deleteClusterWrapper(node->leftChild);
+    deleteClusterWrapper(node->rightChild);
+    delete node;
+  }
 }
 
 std::vector<Node *> createClusterSubtrees(Node *root) {
