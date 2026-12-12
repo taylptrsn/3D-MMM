@@ -54,18 +54,31 @@ def main():
     font = load_font(20)
     small = load_font(16)
     miv_root = root / "MIV"
+    if not miv_root.is_dir():
+        print(f"error: {miv_root} not found - run the visualizers first "
+              "(clock_tree_visualizer.py writes into MIV/<benchmark>/)",
+              file=sys.stderr)
+        sys.exit(2)
     out_dir = root / "contact_sheets"
     out_dir.mkdir(parents=True, exist_ok=True)
-    bench_dirs = sorted(
-        [d for d in miv_root.iterdir() if d.is_dir()],
-        key=lambda p: int(re.search(r"\d+", p.name).group()),
-    )
+
+    def bench_key(p):
+        # Directories without digits (e.g. user-added folders under MIV/)
+        # sort last instead of crashing the whole run.
+        m = re.search(r"\d+", p.name)
+        return (0, int(m.group())) if m else (1, p.name)
+
+    bench_dirs = sorted([d for d in miv_root.iterdir() if d.is_dir()],
+                        key=bench_key)
     for bench_dir in bench_dirs:
         name = bench_dir.name
-        clocks = sorted(
-            bench_dir.glob(f"{name}_manhattan_zeroskew_points_and_lines_z_*.png"),
-            key=lambda p: int(re.search(r"_z_(\d+)\.png$", p.name).group(1)),
-        )
+        clocks = []
+        for p in bench_dir.glob(
+                f"{name}_manhattan_zeroskew_points_and_lines_z_*.png"):
+            if re.search(r"_z_(\d+)\.png$", p.name):
+                clocks.append(p)
+        clocks.sort(key=lambda p: int(
+            re.search(r"_z_(\d+)\.png$", p.name).group(1)))
         if not clocks:
             print(f"skip {name}: no clock-tree PNGs")
             continue

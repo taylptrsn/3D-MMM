@@ -250,31 +250,75 @@ void placeMergePointsOnAncestors(Node *root, Node *node1, Node *node2,
 // remainder as an exact trim (Node::bufferDelay). If even the largest
 // size overshoots, buffering cannot equalize this merge - return false
 // and let the caller fall back to wire extension. Returns true on insert.
-bool tryInsertSizedBuffer(Node *earlyChild, double requiredDelay,
-                          double downstreamCap) {
-  if (!earlyChild || requiredDelay <= 0.0 || downstreamCap < 0.0 ||
+
+// Smallest library size whose inherent delay does not exceed the
+// required equalization delay, or -1 if even the largest overshoots.
+double bufferSizeFor(double requiredDelay, double downstreamCap) {
+  if (requiredDelay <= 0.0 || downstreamCap < 0.0 ||
       !std::isfinite(requiredDelay) || !std::isfinite(downstreamCap))
-    return false;
+    return -1.0;
   static const double kSizes[] = {1, 2, 4, 8, 16, 32, 64};
   for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); ++i) {
     double size = kSizes[i];
     double achievable = bufferUnits.intrinsicDelay +
                         (bufferUnits.outputResistance / size) * downstreamCap *
                             kOhmFfToPs; // ohm*fF -> ps
-    if (achievable <= requiredDelay) {
-      earlyChild->isBuffered = true;
-      earlyChild->bufferSize = size;
-      earlyChild->bufferDelay = requiredDelay - achievable; // trim (ps)
-      cout << "Buffer inserted on early subtree root " << earlyChild->id
-           << ": size " << size << "x, inherent delay " << achievable
-           << " ps + trim " << earlyChild->bufferDelay
-           << " ps (required " << requiredDelay << " ps)" << endl;
-      return true;
-    }
+    if (achievable <= requiredDelay)
+      return size;
   }
-  cout << "No buffer size can equalize: even 64x inherent delay exceeds "
-       << "required " << requiredDelay << " ps; using wire extension instead."
-       << endl;
+  return -1.0;
+}
+
+bool insertSizedBuffer(Node *earlyChild, double size, double requiredDelay,
+                       double downstreamCap) {
+  if (!earlyChild || size <= 0)
+    return false;
+  double achievable = bufferUnits.intrinsicDelay +
+                      (bufferUnits.outputResistance / size) * downstreamCap *
+                          kOhmFfToPs;
+  earlyChild->isBuffered = true;
+  earlyChild->bufferSize = size;
+  earlyChild->bufferDelay = requiredDelay - achievable; // trim (ps)
+  cout << "Buffer inserted on early subtree root " << earlyChild->id
+       << ": size " << size << "x, inherent delay " << achievable
+       << " ps + trim " << earlyChild->bufferDelay << " ps (required "
+       << requiredDelay << " ps)" << endl;
+  return true;
+}
+
+bool tryInsertSizedBuffer(Node *earlyChild, double requiredDelay,
+                          double downstreamCap) {
+  if (!earlyChild)
+    return false;
+  double size = bufferSizeFor(requiredDelay, downstreamCap);
+  if (size < 0) {
+    cout << "No buffer size can equalize: even 64x inherent delay exceeds "
+         << "required " << requiredDelay
+         << " ps; using wire extension instead." << endl;
+    return false;
+  }
+  return insertSizedBuffer(earlyChild, size, requiredDelay, downstreamCap);
+}
+
+// Phase 3 power-aware choice between buffering and wire extension (both
+// equalize the merge). Incremental switched capacitance: buffer adds
+// Cin(size); extension adds wireC*extensionLength of wire. Pick the
+// cheaper in capacitance (= dynamic power at fixed V/f). Returns true
+// iff a buffer was inserted (extension cancelled by caller).
+bool tryInsertBufferIfPowerCheaper(Node *earlyChild, double requiredDelay,
+                                   double downstreamCap, int extensionLength) {
+  double size = bufferSizeFor(requiredDelay, downstreamCap);
+  if (size < 0)
+    return false;
+  double bufferCapCost = bufferUnits.inputCapacitance * size;
+  double extensionCapCost = wireUnits.capacitance * extensionLength;
+  // Significance threshold: prefer the buffer (wirelength-friendlier)
+  // unless extension is at least 2x cheaper in added capacitance.
+  if (bufferCapCost <= extensionCapCost * 2.0)
+    return insertSizedBuffer(earlyChild, size, requiredDelay, downstreamCap);
+  cout << "Power-aware choice: wire extension (" << extensionCapCost
+       << " fF added) at least 2x cheaper than buffer Cin " << bufferCapCost
+       << " fF; extending wire instead of buffering." << endl;
   return false;
 }
 
@@ -313,7 +357,6 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
   double capacitanceSegment2 = getNodeCapacitance(root, id2);
   cout << "CapSeg2: " << capacitanceSegment2 << endl;
   int lengthOfWire = calculateManhattanDistance(root, id1, id2);
-  double delayDifference = abs(delaySegment1 - delaySegment2);
   int sink1_distance, sink2_distance;
   cout << endl;
   double x1 = node1->x;
@@ -536,7 +579,8 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         Node *earlyChild =
             (delaySegment1 < delaySegment2) ? node1 : node2;
         double earlyCap = getNodeCapacitance(root, earlyChild->id);
-        if (tryInsertSizedBuffer(earlyChild, requiredBufferDelay, earlyCap)) {
+        if (tryInsertBufferIfPowerCheaper(earlyChild, requiredBufferDelay,
+                                          earlyCap, extension)) {
           extension = 0;
           lPrime = lengthOfWire;
         }
@@ -579,6 +623,13 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         }
         std::vector<Point> single{chosen};
         mergingPoints = linear_planar_dme(single);
+        parent->hasAltPlacement = false; // explicit: no alt (see below)
+        // NOTE: no alt placement is stored for extension merges.
+        // Candidates here all sit at the required distance from
+        // subtree 2 only; their distances to subtree 1 differ, so
+        // deferring the choice would break segment electricals assigned
+        // at this merge for subtree 1's segment. Only in-range L-path
+        // corners (equidistant to both children) are deferrable.
       } else {
         cout << "Warning: no valid merging points while extending; using subtree midpoint."
              << endl;
@@ -618,7 +669,8 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         Node *earlyChild =
             (delaySegment1 < delaySegment2) ? node1 : node2;
         double earlyCap = getNodeCapacitance(root, earlyChild->id);
-        if (tryInsertSizedBuffer(earlyChild, requiredBufferDelay, earlyCap)) {
+        if (tryInsertBufferIfPowerCheaper(earlyChild, requiredBufferDelay,
+                                          earlyCap, extension)) {
           extension = 0;
           lPrime = lengthOfWire;
         }
@@ -660,6 +712,8 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         }
         std::vector<Point> single{chosen};
         mergingPoints = linear_planar_dme(single);
+        parent->hasAltPlacement = false; // explicit: no alt (see above)
+        // No alt placement for extension merges: see subtree-2 branch.
       } else {
         cout << "Warning: no valid merging points while extending; using subtree midpoint."
              << endl;
@@ -686,39 +740,38 @@ Node *zeroSkewTree(Node *root) {
   if (hasPhysicalLocation(root->leftChild) &&
       hasPhysicalLocation(root->rightChild)) {
     // Phase 3 look-ahead (M3D-ZSTLA style): each child may carry an
-    // alternate L-path corner for its merging point, deferred from the
-    // child's own merge. Both corners realize identical distances to
-    // the child's children (identical segment terms and subtreeDelay),
-    // so choosing here only affects this merge's parent->child segment
-    // lengths. Pick, per child, the corner minimizing Manhattan
-    // distance to the sibling subtree root - that distance is exactly
-    // this merge's wirelength contribution (parent point lies on the
-    // L-path), so this greedily minimizes total wirelength one level
-    // up. Decisions use a snapshot of both locations, then apply.
+    // alternate placement for its merging point, deferred from the
+    // child's own merge. Both placements realize identical distances
+    // to the child's children (identical segment terms and
+    // subtreeDelay), so choosing here only affects this merge's
+    // parent->child segment lengths. Evaluate SEQUENTIALLY (left
+    // against right's current position, apply, then right against the
+    // NEW left position): each accepted move strictly reduces the
+    // current pair distance, so the final distance is guaranteed no
+    // worse than staying - a simultaneous snapshot decision cannot
+    // guarantee that (both children moving toward each other's old
+    // positions can cross and end up farther apart).
     {
       Node *L = root->leftChild, *R = root->rightChild;
-      int lx = L->x, ly = L->y, rx = R->x, ry = R->y;
-      bool moveL =
-          L->hasAltPlacement &&
-          (abs(L->altX - rx) + abs(L->altY - ry) < abs(lx - rx) + abs(ly - ry));
-      bool moveR =
-          R->hasAltPlacement &&
-          (abs(R->altX - lx) + abs(R->altY - ly) < abs(rx - lx) + abs(ry - ly));
-      if (moveL) {
+      if (L->hasAltPlacement &&
+          abs(L->altX - R->x) + abs(L->altY - R->y) <
+              abs(L->x - R->x) + abs(L->y - R->y)) {
         cout << "Look-ahead: moving node " << L->id << " merging point ("
              << L->x << "," << L->y << ") -> (" << L->altX << "," << L->altY
              << ") to shorten parent segment" << endl;
         L->x = L->altX;
         L->y = L->altY;
       }
-      if (moveR) {
+      L->hasAltPlacement = false;
+      if (R->hasAltPlacement &&
+          abs(R->altX - L->x) + abs(R->altY - L->y) <
+              abs(R->x - L->x) + abs(R->y - L->y)) {
         cout << "Look-ahead: moving node " << R->id << " merging point ("
              << R->x << "," << R->y << ") -> (" << R->altX << "," << R->altY
              << ") to shorten parent segment" << endl;
         R->x = R->altX;
         R->y = R->altY;
       }
-      L->hasAltPlacement = false;
       R->hasAltPlacement = false;
     }
     // Phase 2: refresh loadCaps and subtree delays before merging so
@@ -738,6 +791,52 @@ Node *zeroSkewTree(Node *root) {
     assignChildSegment(root, root->rightChild);
     depthFirstCapacitance(root);
     computeSubtreeDelay(root);
+    // Buffer trim correction (one iteration): the sizing trim makes
+    // bufferDelayAt(early) equal the required difference, but realized
+    // root-to-sink delays also include the incoming wire segment terms
+    // - notably R_seg*Cin (the buffer's input cap now loads the upstream
+    // segment) and the actual placed geometry, which the sizing pass
+    // could not know. If exactly one direct child carries a buffer
+    // (inserted by this merge), adjust its trim by the realized path
+    // residual so both sides' root-to-sink delays match. Trim is
+    // floored so bufferDelayAt stays >= 0.
+    {
+      Node *bufferedChild = nullptr, *otherChild = nullptr;
+      int bufferedCount = 0;
+      Node *kids[2] = {root->leftChild, root->rightChild};
+      for (int i = 0; i < 2; ++i) {
+        if (kids[i]->isBuffered) {
+          bufferedCount++;
+          bufferedChild = kids[i];
+          otherChild = kids[1 - i];
+        }
+      }
+      // Exactly one buffered direct child is the invariant (only the
+      // early child of this merge can be buffered here); if both were
+      // somehow set, skip the correction rather than guess.
+      if (bufferedCount == 1 && bufferedChild && otherChild) {
+        double pathBuffered = wireSegmentDelay(bufferedChild) +
+                              bufferedChild->subtreeDelay;
+        double pathOther = wireSegmentDelay(otherChild) +
+                           otherChild->subtreeDelay;
+        double residual = pathBuffered - pathOther;
+        if (residual != 0.0) {
+          double below = max(0.0, bufferedChild->capacitance -
+                                      bufferInputCapacitance(bufferedChild));
+          double minTrim = -(bufferUnits.intrinsicDelay +
+                             bufferOutputResistance(bufferedChild) * below *
+                                 kOhmFfToPs);
+          double newTrim = max(bufferedChild->bufferDelay - residual, minTrim);
+          if (newTrim != bufferedChild->bufferDelay) {
+            cout << "Buffer trim correction on node " << bufferedChild->id
+                 << ": " << bufferedChild->bufferDelay << " -> " << newTrim
+                 << " ps (residual " << residual << " ps)" << endl;
+            bufferedChild->bufferDelay = newTrim;
+            computeSubtreeDelay(root);
+          }
+        }
+      }
+    }
     cout << "Merged At: (" << root->x << ", " << root->y << ")" << endl;
     cout << "ZeroSkewMerges: " << ZeroSkewMerges << endl;
   }

@@ -101,7 +101,9 @@ struct Node {
   string color;
   int dieIndex;
   double capacitance;
-  double resistance;
+  double resistance; // DEPRECATED/unused since the Phase 2 segment model
+                     // (use segmentResistance below); kept only for
+                     // constructor compatibility at existing call sites
   double elmoreDelay;
   bool isBuffered;
   int x, y, z;

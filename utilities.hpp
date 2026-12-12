@@ -249,9 +249,12 @@ bool ensureOutputDirectory(const string &dir) {
 // left stale output files behind, and the exporters open those files in
 // append mode, so results from a previous run would silently mix in.
 // Phase 5: `outDir` (default "") selects the directory to clean.
-void cleanupPreviousFiles(int maxZ, const string &outDir = "") {
+// `minZ` (default 1) is the lowest tier present in the design; review
+// fix: z=0/negative tiers append to the same filenames and were missed
+// by the old 1..maxZ loop, duplicating their blocks on re-runs.
+void cleanupPreviousFiles(int maxZ, const string &outDir = "", int minZ = 1) {
   // Delete DBSCAN results files
-  for (int z = 1; z <= maxZ; z++) {
+  for (int z = minZ; z <= maxZ; z++) {
     string dbscan_file =
         joinPath(outDir, "dbscan_results_z_" + to_string(z) + ".csv");
     string zeroskew_file =

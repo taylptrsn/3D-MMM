@@ -851,13 +851,20 @@ TEST_CASE(zeroSkewTree_merges_miv_and_real_leaves_with_inherited_delay) {
   CHECK_FALSE(mivLeaf->isBuffered);
   CHECK_FALSE(root->isBuffered);
   CHECK_CLOSE(realLeaf->bufferSize, 1.0, 1e-9);
-  // trim = 100 - (17 + 122*15*0.001) = 81.17
-  CHECK_CLOSE(realLeaf->bufferDelay, 81.17, 1e-9);
-  // Buffer-at-node delay equals the required 100 ps by construction:
+  // Sizing trim = 100 - (17 + 122*15*0.001) = 81.17, then the review-fix
+  // trim correction subtracts the realized path residual (wire segment
+  // terms 9.52 vs 2.31 ps - the MIV leaf's segment includes +2 ohm MIV
+  // resistance - incl. R_seg*Cin): 81.17 - 7.21 = 73.96.
+  CHECK_CLOSE(realLeaf->bufferDelay, 73.96, 1e-6);
   depthFirstCapacitance(root);
-  CHECK_CLOSE(bufferDelayAt(realLeaf), 100.0, 1e-9);
-  CHECK_CLOSE(realLeaf->subtreeDelay, 100.0, 1e-9);
+  CHECK_CLOSE(bufferDelayAt(realLeaf), 92.79, 1e-6);
+  CHECK_CLOSE(realLeaf->subtreeDelay, 92.79, 1e-6);
   CHECK_CLOSE(mivLeaf->subtreeDelay, 100.0, 1e-9); // its inherited delay
+  // True leaf delays from the root must now match (the regression the
+  // reviewer caught: previously ~102.3 vs ~109.5 ps):
+  depthFirstDelay(root);
+  CHECK_CLOSE(mivLeaf->elmoreDelay, 102.31, 1e-6);
+  CHECK_CLOSE(realLeaf->elmoreDelay, 102.31, 1e-6);
   // Segment electricals assigned from the placed merging point:
   CHECK_TRUE(mivLeaf->segmentResistance > 0);
   CHECK_TRUE(realLeaf->segmentResistance > 0);
@@ -1096,6 +1103,88 @@ TEST_CASE(zeroSkewTree_coincident_children_do_not_nan) {
   CHECK_TRUE(std::isfinite(a->segmentResistance));
   CHECK_TRUE(std::isfinite(b->segmentResistance));
   deleteTree(root);
+}
+
+TEST_CASE(bufferSizeFor_and_power_aware_extension_choice) {
+  setDefaults(); // buffer {122, 24, 17}
+  CHECK_CLOSE(bufferSizeFor(100.0, 15.0), 1.0, 1e-9);
+  CHECK_CLOSE(bufferSizeFor(10.0, 15.0), -1.0, 1e-9); // below intrinsic
+  CHECK_CLOSE(bufferSizeFor(20.0, 1000.0), 64.0, 1e-9);
+
+  // Power-aware branch: same out-of-range merge as the buffer test, but
+  // with tiny wire capacitance the extension's added switched cap
+  // (wireC*extension ~5.6 fF) is cheaper than buffer Cin (24 fF), so NO
+  // buffer must be inserted even though sizing would fit.
+  Sink miv = mkSink(100, 100, 1, 15);
+  miv.sink_type = "MIV";
+  miv.delay = 100;
+  miv.representativeId = 3;
+  Node *mivLeaf(new Node({miv}, "Gray", 0, 0, false, 2, 100, 100, 2));
+  Node *realLeaf(new Node({mkSink(500, 100, 2, 15)}, "Gray", 0, 0, false, 3,
+                          500, 100, 2));
+  Node *root(new Node({}, "Gray", 0, 0, false, 1, -1, -1, -1));
+  root->leftChild = mivLeaf;
+  root->rightChild = realLeaf;
+  wireUnits.capacitance = 0.0001; // extension becomes power-cheap
+  zeroSkewTree(root);
+  CHECK_FALSE(realLeaf->isBuffered);
+  CHECK_FALSE(mivLeaf->isBuffered);
+  CHECK_FALSE(root->isBuffered);
+  CHECK_TRUE(hasPhysicalLocation(root));
+  wireUnits.capacitance = 0.2; // restore
+  deleteTree(root);
+}
+
+TEST_CASE(zeroSkewTree_extension_merge_stores_no_alt_and_segments_match) {
+  // Review blocker regression: extension-branch candidates realize the
+  // required distance to ONE child only, so no alternate placement may
+  // be stored for deferral (moving the parent later would silently
+  // change the other child's segment length while its assigned
+  // electricals stayed stale). Also assert assigned segment electricals
+  // match the realized geometry after the merge.
+  setDefaults();
+  Sink miv = mkSink(100, 100, 1, 15);
+  miv.sink_type = "MIV";
+  miv.delay = 100;
+  Node *mivLeaf(new Node({miv}, "Gray", 0, 0, false, 2, 100, 100, 2));
+  Node *realLeaf(new Node({mkSink(500, 100, 2, 15)}, "Gray", 0, 0, false, 3,
+                          500, 100, 2));
+  Node *root(new Node({}, "Gray", 0, 0, false, 1, -1, -1, -1));
+  root->leftChild = mivLeaf;
+  root->rightChild = realLeaf;
+  zeroSkewTree(root);
+  CHECK_TRUE(hasPhysicalLocation(root));
+  CHECK_FALSE(root->hasAltPlacement); // extension merges store no alt
+  // Segment electricals must match realized geometry:
+  // segR = wireR*dist (+ mivR on the MIV leaf), segC = wireC*dist.
+  double dMiv = abs(root->x - mivLeaf->x) + abs(root->y - mivLeaf->y);
+  double dReal = abs(root->x - realLeaf->x) + abs(root->y - realLeaf->y);
+  CHECK_CLOSE(mivLeaf->segmentResistance, wireUnits.resistance * dMiv +
+                                              mivUnits.resistance,
+              1e-9);
+  CHECK_CLOSE(mivLeaf->segmentCapacitance, wireUnits.capacitance * dMiv,
+              1e-9);
+  CHECK_CLOSE(realLeaf->segmentResistance, wireUnits.resistance * dReal,
+              1e-9);
+  CHECK_CLOSE(realLeaf->segmentCapacitance, wireUnits.capacitance * dReal,
+              1e-9);
+  deleteTree(root);
+}
+
+TEST_CASE(cleanupPreviousFiles_cleans_z0_and_negative_tiers) {
+  // Review fix: the old 1..maxZ loop missed z<=0 tiers, whose exporters
+  // append - duplicated blocks on re-runs into the same directory.
+  inScratchDir("_ut_cleanup_z0", [] {
+    for (int z = -1; z <= 2; ++z) {
+      std::ofstream(("zeroskew_points_and_lines_z_" + std::to_string(z) + ".txt").c_str()) << "x";
+      std::ofstream(("dbscan_results_z_" + std::to_string(z) + ".csv").c_str()) << "x";
+    }
+    cleanupPreviousFiles(2, "", -1);
+    for (int z = -1; z <= 2; ++z) {
+      CHECK_FALSE(fileNonEmpty("zeroskew_points_and_lines_z_" + std::to_string(z) + ".txt"));
+      CHECK_FALSE(fileNonEmpty("dbscan_results_z_" + std::to_string(z) + ".csv"));
+    }
+  });
 }
 
 TEST_CASE(computeSubtreeDelay_takes_max_segment_path) {

@@ -373,6 +373,43 @@ int main(int argc, char **argv) {
     verifyTier("_it_globalskew", 1, z1);
     verifyTier("_it_globalskew", 2, z2);
     verifyTier("_it_globalskew", 3, z3);
+
+    // Clustered variant (review fix): points within eps of each other so
+    // clusters are multi-sink and segment delays are nonzero - this is
+    // the non-vacuous version of the skew assertion above (with the
+    // singleton input, every segment is 0 and skew is trivially 0).
+    std::vector<std::string> clines = {
+        "100 100 1 15", "140 120 1 15", "120 150 1 15",
+        "160 160 2 15", "200 180 2 15", "180 210 2 15",
+        "240 240 3 15", "280 260 3 15", "260 290 3 15"};
+    std::vector<std::array<double, 3>> cz1 = {{100,100,1},{140,120,1},{120,150,1}};
+    std::vector<std::array<double, 3>> cz2 = {{160,160,2},{200,180,2},{180,210,2}};
+    std::vector<std::array<double, 3>> cz3 = {{240,240,3},{280,260,3},{260,290,3}};
+    prepScratch("_it_globalskew_cl");
+    writeInput("_it_globalskew_cl/in_cl.txt", clines);
+    RunResult cr = runMmm(exe, "_it_globalskew_cl", "in_cl.txt", true);
+    check(cr.exitCode == 0, "globalskew-clustered: exit code 0 (got " +
+                                std::to_string(cr.exitCode) + ")");
+    {
+      std::ifstream cap2("_it_globalskew_cl/run_out.txt");
+      std::stringstream buf2;
+      buf2 << cap2.rdbuf();
+      double skew2 = -1;
+      int checked2 = -1;
+      check(parseGlobalSkew(buf2.str(), skew2, checked2),
+            "globalskew-clustered: skew summary printed");
+      check(checked2 == 9, "globalskew-clustered: all 9 sinks checked");
+      // Measured ~0.58 ps with nonzero segments; bound 5 ps catches
+      // order-of-magnitude regressions while tolerating placement drift.
+      check(skew2 > 0.0 && skew2 <= 5.0,
+            "globalskew-clustered: skew nonzero and within bound (got " +
+                std::to_string(skew2) + " ps)");
+      check(buf2.str().find("z1=1") != std::string::npos,
+            "globalskew-clustered: tier 1 formed a single cluster");
+    }
+    verifyTier("_it_globalskew_cl", 1, cz1);
+    verifyTier("_it_globalskew_cl", 2, cz2);
+    verifyTier("_it_globalskew_cl", 3, cz3);
   }
 
   // --- Test 7: CLI / output directory / exit codes (Phase 5) -----------------
@@ -522,6 +559,65 @@ int main(int argc, char **argv) {
           "tiergap: tier-0 MIVs chained into tier 2 (z2=3 MIVs)");
     verifyTier("_it_tiergap", 0, z0);
     verifyTier("_it_tiergap", 2, z2);
+  }
+
+  // --- Test 10: cross-tier MIV corner choice (Phase 3 look-ahead) ----------
+  {
+    // Tier-1 cluster (100,100)-(160,140): equal delays -> tapping split
+    // 50/50, horiz corner (150,100), vert corner (110,140). The sole
+    // tier-2 sink at (110,150) is much closer to the vert corner, so
+    // main's cross-tier choice must move the MIV root there; the tier-1
+    // export's "(MIV Node)" point must be (110,140).
+    std::vector<std::string> lines = {
+        "100 100 1 15", "160 140 1 15", "110 150 2 15"};
+    std::vector<std::array<double, 3>> z1 = {{100,100,1},{160,140,1}};
+    std::vector<std::array<double, 3>> z2 = {{110,150,2}};
+    prepScratch("_it_crosstier");
+    writeInput("_it_crosstier/in_crosstier.txt", lines);
+    RunResult r = runMmm(exe, "_it_crosstier", "in_crosstier.txt");
+    check(r.exitCode == 0, "crosstier: exit code 0 (got " +
+                               std::to_string(r.exitCode) + ")");
+    std::ifstream tf("_it_crosstier/zeroskew_points_and_lines_z_1.txt");
+    std::stringstream tbuf;
+    tbuf << tf.rdbuf();
+    check(tbuf.str().find("P 110 140 (MIV Node)") != std::string::npos,
+          "crosstier: MIV root placed at vert corner (110,140) toward "
+          "tier 2");
+    verifyTier("_it_crosstier", 1, z1);
+    verifyTier("_it_crosstier", 2, z2);
+  }
+
+  // --- Test 11: cross-tier choice uses nearest sink, not centroid ----------
+  {
+    // Same tier-1 cluster as Test 10 (horiz corner (150,100), vert
+    // (110,140)). Tier 2: one consumer sink at (110,150) (10 from the
+    // vert corner, 90 from horiz) plus a five-sink east cluster around
+    // (310,110) that drags the tier centroid to ~(277,117) - closer to
+    // horiz (143) than vert (189), so a centroid rule would pick horiz.
+    // The nearest-sink rule picks vert (10 < 90), i.e. toward the
+    // actual consuming sink. Asserted via the exported MIV point.
+    std::vector<std::string> lines = {
+        "100 100 1 15", "160 140 1 15",
+        "110 150 2 15",
+        "300 100 2 15", "320 100 2 15", "300 120 2 15", "320 120 2 15",
+        "310 110 2 15"};
+    std::vector<std::array<double, 3>> z1 = {{100,100,1},{160,140,1}};
+    std::vector<std::array<double, 3>> z2 = {{110,150,2},{300,100,2},
+                                             {320,100,2},{300,120,2},
+                                             {320,120,2},{310,110,2}};
+    prepScratch("_it_crosstier2");
+    writeInput("_it_crosstier2/in_ct2.txt", lines);
+    RunResult r = runMmm(exe, "_it_crosstier2", "in_ct2.txt");
+    check(r.exitCode == 0, "crosstier2: exit code 0 (got " +
+                               std::to_string(r.exitCode) + ")");
+    std::ifstream tf("_it_crosstier2/zeroskew_points_and_lines_z_1.txt");
+    std::stringstream tbuf;
+    tbuf << tf.rdbuf();
+    check(tbuf.str().find("P 110 140 (MIV Node)") != std::string::npos,
+          "crosstier2: MIV root at vert corner under nearest-sink rule "
+          "(centroid rule would pick horiz)");
+    verifyTier("_it_crosstier2", 1, z1);
+    verifyTier("_it_crosstier2", 2, z2);
   }
 
   std::cerr << "\n" << g_checks << " checks run, " << g_fails << " failed." << std::endl;

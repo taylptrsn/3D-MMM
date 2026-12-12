@@ -103,10 +103,13 @@ int main(int argc, char **argv) {
   }
   // FIX: cleanup used to run BEFORE parsing with a hardcoded z-range of 1..10,
   // so designs with more tiers left stale files behind (outputs are appended).
-  int maxZ = 0;
-  for (const auto &sink : sinks)
+  int maxZ = sinks.empty() ? 0 : sinks[0].z;
+  int minZ = maxZ;
+  for (const auto &sink : sinks) {
     maxZ = max(maxZ, sink.z);
-  cleanupPreviousFiles(maxZ, outputDir);
+    minZ = min(minZ, sink.z);
+  }
+  cleanupPreviousFiles(maxZ, outputDir, minZ);
   // Separate sinks by their z-coordinate
   map<int, vector<Sink>> sinksByZ;
   std::map<int, std::vector<Sink>> tierMIVSinks;
@@ -215,6 +218,46 @@ int main(int argc, char **argv) {
       depthFirstCapacitance(zeroSkewSubtree);
       depthFirstDelay(zeroSkewSubtree);
       computeSubtreeDelay(zeroSkewSubtree); // Phase 2: root-to-sink delay
+
+      // Phase 3 cross-tier look-ahead: if this subtree root (the future
+      // MIV) carries a deferred alternate corner, choose now - with the
+      // whole design known - the corner closer to the next tier. The
+      // consuming cluster is unknown until next-tier clustering runs
+      // (and the choice itself can perturb it), so this is a heuristic:
+      // minimize distance to the NEAREST next-tier sink (the likely
+      // consumer cluster's region), not the next-tier centroid (an
+      // east-edge MIV destined for an east cluster would be dragged
+      // west by a west-heavy centroid). Top tier: clock source.
+      // Both corners realize identical distances to this subtree's
+      // children, so this only affects upcoming inter-tier routing.
+      // The choice happens before export, so tier files stay consistent.
+      if (zeroSkewSubtree->hasAltPlacement) {
+        double curDist, altDist;
+        auto nextTier = sinksByZ.upper_bound(z);
+        if (nextTier != sinksByZ.end() && !nextTier->second.empty()) {
+          curDist = altDist = numeric_limits<double>::max();
+          for (const auto &s : nextTier->second) {
+            curDist = min(curDist, (double)(abs(zeroSkewSubtree->x - s.x) +
+                                            abs(zeroSkewSubtree->y - s.y)));
+            altDist = min(altDist, (double)(abs(zeroSkewSubtree->altX - s.x) +
+                                            abs(zeroSkewSubtree->altY - s.y)));
+          }
+        } else {
+          curDist = abs(zeroSkewSubtree->x - clockSource.x) +
+                    abs(zeroSkewSubtree->y - clockSource.y);
+          altDist = abs(zeroSkewSubtree->altX - clockSource.x) +
+                    abs(zeroSkewSubtree->altY - clockSource.y);
+        }
+        if (altDist < curDist) {
+          cout << "Cross-tier look-ahead: moving MIV root (" 
+               << zeroSkewSubtree->x << "," << zeroSkewSubtree->y << ") -> ("
+               << zeroSkewSubtree->altX << "," << zeroSkewSubtree->altY
+               << ") toward next tier" << endl;
+          zeroSkewSubtree->x = zeroSkewSubtree->altX;
+          zeroSkewSubtree->y = zeroSkewSubtree->altY;
+        }
+        zeroSkewSubtree->hasAltPlacement = false;
+      }
 
       // Phase 3: power estimation + TSV segment counting for this subtree.
       {
