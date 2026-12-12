@@ -1,0 +1,10 @@
+# Program outputs (regenerable with Utilities/capture_benchmark_summary.py
+# and the visualizers; see runs/ in the working copy if present)
+runs/
+log_*.txt
+zeroskew_points_and_lines_z_*.txt
+dbscan_results_z_*.csv
+
+# Build artifacts
+*.exe
+__pycache__/

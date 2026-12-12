@@ -37,6 +37,25 @@ pandas
 
 ___
 
+## Exported geometry: direct endpoints, topology wirelength
+
+The C++ exporter writes only endpoint pairs: `P x y` points and
+`L x1 y1 x2 y2` segments between parent/child tree nodes
+(`zeroskew_points_and_lines_z_*.txt`). That stored geometry is *direct* —
+no routing bends are recorded.
+
+- The **Manhattan rendering** in `clock_tree_visualizer.py` inserts a
+  display bend at `(x1, y2)` to draw orthogonal-looking routes. The bend
+  is schematic: it is not stored in the export and must not be measured
+  off the PNG.
+- The C++ **wirelength** is computed on the tree topology as the sum of
+  Manhattan distances (`|dx|+|dy|`) over parent–child node pairs, which
+  equals the length of either L-shaped route for that pair. Use the
+  numeric wirelength/skew values from the C++ log/`mmm` stdout for any
+  quantitative work; treat the PNGs as visual inspection aids.
+
+___
+
 ## Testcase Generator
 ### INPUT
 These parameters are set within the script:
@@ -68,7 +87,8 @@ Input files:
     
 Optional command-line arguments:
   - subdirectory: Name of the subdirectory in the MIV folder (if not provided, user will be prompted)
-  - interactive: Boolean flag(true/false) for interactive plot display (if not provided, user will be prompted) 
+  - interactive: Boolean flag(true/false) for interactive plot display (if not provided, user will be prompted)
+  - dpi: PNG resolution (default 500; pass e.g. 130 for batch/contact-sheet renders)
 
 ### OUTPUT
 Generates two types of PNG image files for each input file, located in the same directory as input file:
@@ -77,7 +97,7 @@ Generates two types of PNG image files for each input file, located in the same 
 If interactive mode is enabled, displays plots on screen
 
 ### Usage
-- Run via `python clock_tree_visualizer.py [subdirectory] [interactive]`
+- Run via `python clock_tree_visualizer.py [subdirectory] [interactive] [dpi]`
   - if the command line arguments are not provided the user will be prompted to indicate their choice
 ___
 
@@ -92,6 +112,7 @@ Input files:
 Optional command-line arguments:
   - subdirectory: Name of the subdirectory in the MIV folder (if not provided, user will be prompted)
   - interactive: Boolean flag(true/false) for interactive plot display (if not provided, user will be prompted)
+  - dpi: PNG resolution for saved plots (default 100)
 
 ### OUTPUT
 Generates a PNG image files for each input file, located in the same directory as input file:
@@ -100,7 +121,7 @@ Generates a PNG image files for each input file, located in the same directory a
 If interactive mode is enabled, displays plots on screen
 
 ### Usage
-- Run via `python clustering_visualizer.py [subdirectory] [interactive]`
+- Run via `python clustering_visualizer.py [subdirectory] [interactive] [dpi]`
   - if the command line arguments are not provided the user will be prompted to indicate their choice
 
 

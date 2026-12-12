@@ -100,7 +100,10 @@ bool blockConnected(const std::vector<Pt> &pts,
   std::map<std::pair<long, long>, int> idx;
   for (size_t i = 0; i < pts.size(); ++i) {
     auto key = std::make_pair((long)std::lround(pts[i].x), (long)std::lround(pts[i].y));
-    if (!idx.count(key)) idx[key] = (int)i;
+    // Index by unique-coordinate position, NOT the original point index:
+    // exported blocks contain duplicate coordinates, and using i here
+    // made index values exceed the parent vector size (out-of-bounds).
+    if (!idx.count(key)) idx[key] = (int)idx.size();
   }
   std::vector<int> parent(idx.size());
   for (size_t i = 0; i < parent.size(); ++i) parent[i] = (int)i;
@@ -132,17 +135,22 @@ struct RunResult { int exitCode; };
 
 // captureOutput: redirect the child's stdout/stderr into run_out.txt inside
 // the scratch dir instead of nul, so tests can inspect error messages.
-RunResult runMmm(const std::string &exeAbs, const std::string &scratch,
-                 const std::string &inputName, bool captureOutput = false) {
+RunResult runMmmEx(const std::string &exeAbs, const std::string &scratch,
+                   const std::string &args, bool captureOutput = false) {
   char cwd[1024];
   _getcwd(cwd, sizeof(cwd));
   _chdir(scratch.c_str());
   std::string run = captureOutput
-                        ? "\"" + exeAbs + "\" " + inputName + " 150 >run_out.txt 2>&1"
-                        : "\"" + exeAbs + "\" " + inputName + " 150 >nul 2>&1";
+                        ? "\"" + exeAbs + "\" " + args + " >run_out.txt 2>&1"
+                        : "\"" + exeAbs + "\" " + args + " >nul 2>&1";
   int rc = std::system(run.c_str());
   _chdir(cwd);
   return {rc};
+}
+
+RunResult runMmm(const std::string &exeAbs, const std::string &scratch,
+                 const std::string &inputName, bool captureOutput = false) {
+  return runMmmEx(exeAbs, scratch, inputName + " 150", captureOutput);
 }
 
 std::string fullpath(const std::string &p) {
@@ -209,6 +217,23 @@ void verifyTier(const std::string &scratch, int z,
   }
   check(logOk, "tier z=" + std::to_string(z) +
                ": log contains 'Execution time' (run completed, not silently killed)");
+}
+
+// Parse the Phase-1 global-skew summary main() prints to stdout:
+//   "Global sinks checked: <N>"
+//   "Global skew (max-min) = <value> ps"
+bool parseGlobalSkew(const std::string &output, double &skewOut,
+                     int &countOut) {
+  const std::string skewMarker = "Global skew (max-min) = ";
+  size_t p = output.rfind(skewMarker);
+  if (p == std::string::npos) return false;
+  std::istringstream is(output.substr(p + skewMarker.size()));
+  if (!(is >> skewOut)) return false;
+  const std::string countMarker = "Global sinks checked: ";
+  size_t q = output.rfind(countMarker);
+  if (q == std::string::npos) return false;
+  std::istringstream ic(output.substr(q + countMarker.size()));
+  return (bool)(ic >> countOut);
 }
 
 } // namespace
@@ -297,6 +322,206 @@ int main(int argc, char **argv) {
     buf << cap.rdbuf();
     check(buf.str().find("no sinks") != std::string::npos,
           "empty: error message mentions 'no sinks'");
+  }
+
+  // --- Test 6: global all-tier skew (Phase 1) --------------------------------
+  {
+    // Three tiers, two sinks each, every capacitance = 15 fF. The binary
+    // must report a global (all-tier) skew over all 6 real sinks:
+    // cross-tier MIV delay propagation is what makes this number meaning-
+    // ful - before Phase 1 the MIV delay was dropped and no global figure
+    // existed at all.
+    //
+    // Phase-2 model expectation: delays are path-sum segment Elmore
+    // terms (wireR/wireC x placed segment lengths, MIV via R/C from the
+    // Phase-2 defaults). With the current DBSCAN defaults
+    // (eps=0.085*width=85um here) these three tiers' points are all
+    // >85um apart, so every sink is a singleton cluster and the measured
+    // skew is 0 ps. The bound below (25 ps) is a regression guard
+    // against runaway/unpropagated accounting, not a tight expectation:
+    // under the earlier eps=width default the same input measured
+    // ~5.5 ps, and clustered inputs on real benchmarks measure up to
+    // ~10^2-10^4 ps on the large generated ones (see runs/summary.csv).
+    std::vector<std::string> lines = {
+        "100 100 1 15", "300 300 1 15",
+        "500 500 2 15", "700 200 2 15",
+        "200 800 3 15", "900 600 3 15"};
+    std::vector<std::array<double, 3>> z1 = {{100,100,1},{300,300,1}};
+    std::vector<std::array<double, 3>> z2 = {{500,500,2},{700,200,2}};
+    std::vector<std::array<double, 3>> z3 = {{200,800,3},{900,600,3}};
+    prepScratch("_it_globalskew");
+    writeInput("_it_globalskew/in_globalskew.txt", lines);
+    RunResult r = runMmm(exe, "_it_globalskew", "in_globalskew.txt", true);
+    check(r.exitCode == 0, "globalskew: exit code 0 (got " +
+                               std::to_string(r.exitCode) + ")");
+    std::ifstream cap("_it_globalskew/run_out.txt");
+    std::stringstream buf;
+    buf << cap.rdbuf();
+    double skew = -1;
+    int checked = -1;
+    check(parseGlobalSkew(buf.str(), skew, checked),
+          "globalskew: 'Global skew' summary printed to stdout");
+    check(checked == 6, "globalskew: all 6 real sinks checked (got " +
+                            std::to_string(checked) + ")");
+    check(skew >= 0.0 && skew <= 25.0,
+          "globalskew: measured all-tier skew within expected bound (got " +
+              std::to_string(skew) + " ps)");
+    check(buf.str().find("Total dynamic power = ") != std::string::npos,
+          "globalskew: Phase 3 power summary printed to stdout");
+    check(buf.str().find("MIVs per tier (limit ") != std::string::npos,
+          "globalskew: Phase 3 MIV-per-tier report printed to stdout");
+    verifyTier("_it_globalskew", 1, z1);
+    verifyTier("_it_globalskew", 2, z2);
+    verifyTier("_it_globalskew", 3, z3);
+  }
+
+  // --- Test 7: CLI / output directory / exit codes (Phase 5) -----------------
+  {
+    std::vector<std::string> lines = {
+        "100 100 1 10", "300 200 1 10", "500 700 1 10", "200 800 1 10"};
+    prepScratch("_it_cli");
+    writeInput("_it_cli/in_cli.txt", lines);
+
+    // --outdir routes every output (log + tier files) into out/
+    RunResult r = runMmmEx(exe, "_it_cli", "in_cli.txt 150 --outdir=out", true);
+    check(r.exitCode == 0, "cli: --outdir run exit 0 (got " +
+                               std::to_string(r.exitCode) + ")");
+    check(existsNonEmpty("_it_cli/out", "zeroskew_points_and_lines_z_1.txt"),
+          "cli: tier output written under --outdir");
+    check(!existsNonEmpty("_it_cli", "zeroskew_points_and_lines_z_1.txt"),
+          "cli: no tier output leaked into cwd when --outdir is set");
+    bool logInOut = false;
+    {
+      FILE *pipe = _popen("dir /b _it_cli\\out\\log_*.txt", "r");
+      if (pipe) {
+        char name[256];
+        if (fgets(name, sizeof(name), pipe)) logInOut = true;
+        _pclose(pipe);
+      }
+    }
+    check(logInOut, "cli: log file written under --outdir");
+    {
+      std::ifstream cap("_it_cli/run_out.txt");
+      std::stringstream buf;
+      buf << cap.rdbuf();
+      check(buf.str().find("Global skew") != std::string::npos,
+            "cli: console summary still printed with --outdir");
+    }
+
+    // --help: exit 0, usage on stdout, no synthesis
+    r = runMmmEx(exe, "_it_cli", "--help", true);
+    check(r.exitCode == 0, "cli: --help exit 0 (got " +
+                               std::to_string(r.exitCode) + ")");
+    {
+      std::ifstream cap("_it_cli/run_out.txt");
+      std::stringstream buf;
+      buf << cap.rdbuf();
+      check(buf.str().find("Usage:") != std::string::npos &&
+                buf.str().find("--outdir") != std::string::npos,
+            "cli: --help prints usage with --outdir");
+    }
+
+    // Invalid bound: usage error -> exit 2 (atoi used to silently make 0)
+    r = runMmmEx(exe, "_it_cli", "in_cli.txt notanumber", true);
+    check(r.exitCode == 2, "cli: invalid bound exit 2 (got " +
+                               std::to_string(r.exitCode) + ")");
+    {
+      std::ifstream cap("_it_cli/run_out.txt");
+      std::stringstream buf;
+      buf << cap.rdbuf();
+      check(buf.str().find("invalid bound") != std::string::npos,
+            "cli: invalid bound message mentions the bound");
+    }
+
+    // Missing input file: runtime error -> exit 1 with a clear message
+    r = runMmmEx(exe, "_it_cli", "no_such_input.txt 150", true);
+    check(r.exitCode == 1, "cli: missing input exit 1 (got " +
+                               std::to_string(r.exitCode) + ")");
+    {
+      std::ifstream cap("_it_cli/run_out.txt");
+      std::stringstream buf;
+      buf << cap.rdbuf();
+      check(buf.str().find("Error opening input file") !=
+                std::string::npos,
+            "cli: missing input message names the file");
+    }
+  }
+
+  // --- Test 8: topology bound --max-miv-per-tier (Phase 3) -------------------
+  {
+    // Same multi-tier input as Test 3, but with the MIV-per-tier bound
+    // forced to 1: cluster groups must merge down to a single MIV per
+    // tier while every sink is still synthesized and exported.
+    std::vector<std::string> lines = {
+        "100 100 1 10", "300 300 1 10",
+        "500 500 2 10", "700 200 2 10",
+        "200 800 3 10", "900 600 3 10"};
+    std::vector<std::array<double, 3>> z1 = {{100,100,1},{300,300,1}};
+    std::vector<std::array<double, 3>> z2 = {{500,500,2},{700,200,2}};
+    std::vector<std::array<double, 3>> z3 = {{200,800,3},{900,600,3}};
+    prepScratch("_it_bound");
+    writeInput("_it_bound/in_bound.txt", lines);
+    RunResult r = runMmmEx(exe, "_it_bound",
+                           "in_bound.txt 150 --max-miv-per-tier=1", true);
+    check(r.exitCode == 0, "bound: exit code 0 (got " +
+                               std::to_string(r.exitCode) + ")");
+    std::ifstream cap("_it_bound/run_out.txt");
+    std::stringstream buf;
+    buf << cap.rdbuf();
+    std::string out = buf.str();
+    // Parse every "z<N>=<count>" token on the MIVs-per-tier console line.
+    std::string marker = "MIVs per tier (limit 1):";
+    size_t p = out.rfind(marker);
+    check(p != std::string::npos, "bound: MIV-per-tier report present");
+    bool withinLimit = false;
+    if (p != std::string::npos) {
+      std::istringstream is(out.substr(p + marker.size()));
+      std::string tok;
+      withinLimit = true;
+      int tiersSeen = 0;
+      while (is >> tok) {
+        if (tok[0] != 'z') break;
+        size_t eq = tok.find('=');
+        if (eq == std::string::npos) { withinLimit = false; break; }
+        int count = std::atoi(tok.substr(eq + 1).c_str());
+        if (count > 1) withinLimit = false;
+        tiersSeen++;
+      }
+      check(tiersSeen >= 1, "bound: per-tier counts parsed");
+    }
+    check(withinLimit, "bound: every tier within max-miv-per-tier=1");
+    verifyTier("_it_bound", 1, z1);
+    verifyTier("_it_bound", 2, z2);
+    verifyTier("_it_bound", 3, z3);
+  }
+
+  // --- Test 9: non-consecutive tiers / z=0 start (review fix) ----------------
+  {
+    // Sinks only at z=0 and z=2. The old z-1 lookup (with z>1 guard)
+    // never chained tier-0 MIVs into tier 2. With previous-present-tier
+    // chaining, tier 2's group must contain the tier-0 MIV sinks:
+    // tier0 points (100,100),(900,900) are >eps apart (2 singleton
+    // clusters -> 2 MIVs), tier2 real sink (500,500) is >eps from both
+    // MIV roots -> z2 group = 3 singleton clusters -> MIVs z2=3.
+    std::vector<std::string> lines = {
+        "100 100 0 10", "900 900 0 10", "500 500 2 10"};
+    std::vector<std::array<double, 3>> z0 = {{100,100,0},{900,900,0}};
+    std::vector<std::array<double, 3>> z2 = {{500,500,2}};
+    prepScratch("_it_tiergap");
+    writeInput("_it_tiergap/in_tiergap.txt", lines);
+    RunResult r = runMmmEx(exe, "_it_tiergap", "in_tiergap.txt 150", true);
+    check(r.exitCode == 0, "tiergap: exit code 0 (got " +
+                               std::to_string(r.exitCode) + ")");
+    std::ifstream cap("_it_tiergap/run_out.txt");
+    std::stringstream buf;
+    buf << cap.rdbuf();
+    std::string out = buf.str();
+    check(out.find("Global sinks checked: 3") != std::string::npos,
+          "tiergap: all 3 sinks accounted in global skew");
+    check(out.find("z2=3") != std::string::npos,
+          "tiergap: tier-0 MIVs chained into tier 2 (z2=3 MIVs)");
+    verifyTier("_it_tiergap", 0, z0);
+    verifyTier("_it_tiergap", 2, z2);
   }
 
   std::cerr << "\n" << g_checks << " checks run, " << g_fails << " failed." << std::endl;

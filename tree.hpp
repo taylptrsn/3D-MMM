@@ -155,109 +155,329 @@ void assignPhysicalLocations(Node *node) {
   assignPhysicalLocations(node->rightChild);
 }
 
-void assignPhysicalCharacteristics(Node *node) {
-  if (!node) {
-    return;
-  }
-  if (node->leftChild == nullptr && node->rightChild == nullptr) {
-    if (!node->sinks.empty()) {
-      // Assign physical location from first sink
-      node->x = node->sinks.front().x;
-      node->y = node->sinks.front().y;
-      node->z = node->sinks.front().z;
-      node->node_type = "Leaf";
-
-      node->capacitance = node->sinks.front().capacitance;
-      // Assign delay from sink to node
-      node->elmoreDelay = node->sinks.front().delay;
-    }
-  }
-  // Recursive assignment for child nodes
-  assignPhysicalCharacteristics(node->leftChild);
-  assignPhysicalCharacteristics(node->rightChild);
-}
+// Phase 2: assignPhysicalCharacteristics() was removed. It was never
+// called (main had it commented out as WIP), and it read the wrong field
+// (Sink::capacitance, which the parser never fills) - wiring it in would
+// have zeroed leaf capacitances. Its job is done by
+// assignPhysicalLocations + depthFirstCapacitance + depthFirstDelay.
 
 // Helper function to check if a node has a physical location
 bool hasPhysicalLocation(const Node *node) {
   return node != nullptr && !(node->x == -1 && node->y == -1 && node->z == -1);
 }
 
+// Collect every node of the tree (pre-order). Used for Phase 3
+// MIV/TSV segment counting and power accounting.
+void collectAllNodes(Node *node, std::vector<Node *> &nodes) {
+  if (!node)
+    return;
+  nodes.push_back(node);
+  collectAllNodes(node->leftChild, nodes);
+  collectAllNodes(node->rightChild, nodes);
+}
+
+// Collect every leaf node of the tree (left-to-right order).
+void collectLeafNodes(Node *node, std::vector<Node *> &leaves) {
+  if (!node)
+    return;
+  if (!node->leftChild && !node->rightChild) {
+    leaves.push_back(node);
+    return;
+  }
+  collectLeafNodes(node->leftChild, leaves);
+  collectLeafNodes(node->rightChild, leaves);
+}
+
+// Cross-tier accumulated delay carried into this subtree by MIV leaves.
+//
+// An MIV sink is the root of a subtree synthesized on a lower tier; its
+// `delay` field is that subtree's (representative) Elmore delay, i.e. the
+// delay already incurred between the MIV connection point and the sinks
+// below it. When the MIV sink becomes a leaf on the next tier, that delay
+// must be added on top of the upper tier's own delay so that
+// depthFirstDelay / ZeroSkewMerge see global (all-tier) arrival times.
+//
+// Convention: for a leaf, the maximum `delay` over its MIV sinks (0 if it
+// holds none - ordinary sinks carry no accumulated delay). For an internal
+// node, the maximum over its subtree, i.e. the representative accumulated
+// delay ZeroSkewMerge should attribute to that whole subtree. Delays on
+// non-MIV sinks are ignored so parsed input (delay == 0) is unaffected.
+double inheritedDelayBelow(Node *node) {
+  if (!node)
+    return 0.0;
+  if (!node->leftChild && !node->rightChild) {
+    double inherited = 0.0;
+    for (const auto &sink : node->sinks) {
+      if (sink.sink_type == "MIV")
+        inherited = max(inherited, sink.delay);
+    }
+    return inherited;
+  }
+  return max(inheritedDelayBelow(node->leftChild),
+             inheritedDelayBelow(node->rightChild));
+}
+
+// One real sink's accumulated clock-to-sink delay, used by the global
+// (all-tier) skew verification in main().
+struct SinkDelayRecord {
+  int x, y, z;     // sink location (z = origin tier)
+  double delay;    // accumulated delay in ps, summed across every tier
+                   // segment on the path from the sink up through its
+                   // chain of MIV representatives
+};
+
+struct SkewSummary {
+  int sinkCount;
+  double minDelay;
+  double maxDelay;
+  double skew; // maxDelay - minDelay (0 for fewer than 2 sinks)
+};
+
+// Summarize a set of global sink delays. Empty input yields all zeros so
+// callers never have to special-case "no sinks recorded".
+SkewSummary summarizeGlobalDelays(const std::vector<SinkDelayRecord> &records) {
+  SkewSummary summary{0, 0.0, 0.0, 0.0};
+  if (records.empty())
+    return summary;
+  summary.sinkCount = (int)records.size();
+  summary.minDelay = records[0].delay;
+  summary.maxDelay = records[0].delay;
+  for (const auto &record : records) {
+    summary.minDelay = min(summary.minDelay, record.delay);
+    summary.maxDelay = max(summary.maxDelay, record.delay);
+  }
+  summary.skew = summary.maxDelay - summary.minDelay;
+  return summary;
+}
+
+
+// =====================================================================
+// Phase 2: segment electrical model
+//
+// Every tree edge parent->child is a wire segment whose resistance and
+// capacitance are assigned by assignChildSegment() once both endpoints
+// have physical locations:
+//   R_seg = wireR * ManhattanLength (+ via resistance, see below)
+//   C_seg = wireC * ManhattanLength (+ TSV capacitance on z-crossings)
+// Vertical connections: an edge into an MIV leaf (sink_type == "MIV")
+// adds mivUnits.resistance in series (its capacitance is already the
+// leaf's sink load, mivUnits.capacitance, counted in loadCap); any other
+// edge whose endpoints are on different tiers adds tsvUnits R and C.
+// (Internal merging points inherit a child's z, so z-crossing detection
+// on internal edges is approximate - documented limitation.)
+//
+// loadCap(node) == Node::capacitance after depthFirstCapacitance():
+// sink input caps + buffer input caps in the subtree + segment caps of
+// edges *below* node (the segment into node is excluded; parents add it).
+// =====================================================================
+
+void assignChildSegment(Node *parent, Node *child) {
+  if (!child)
+    return;
+  child->segmentResistance = 0.0;
+  child->segmentCapacitance = 0.0;
+  child->hasMivSegment = false;
+  child->hasTsvSegment = false;
+  if (!parent || !hasPhysicalLocation(parent) ||
+      !hasPhysicalLocation(child))
+    return;
+  double length = abs(parent->x - child->x) + abs(parent->y - child->y);
+  child->segmentResistance = wireUnits.resistance * length;
+  child->segmentCapacitance = wireUnits.capacitance * length;
+  if (!child->leftChild && !child->rightChild) {
+    bool hasMiv = false;
+    for (const auto &sink : child->sinks)
+      if (sink.sink_type == "MIV")
+        hasMiv = true;
+    if (hasMiv) {
+      child->segmentResistance += mivUnits.resistance;
+      child->hasMivSegment = true;
+      return;
+    }
+  }
+  if (parent->z >= 0 && child->z >= 0 && parent->z != child->z) {
+    child->segmentResistance += tsvUnits.resistance;
+    child->segmentCapacitance += tsvUnits.capacitance;
+    child->hasTsvSegment = true;
+  }
+}
+
+// Sized buffer input capacitance / output resistance at a node
+// (size 1 == the input bufferUnits operating point; Rout scales 1/size,
+// Cin scales with size, intrinsic delay is size-independent here).
+double bufferInputCapacitance(const Node *node) {
+  if (!node || !node->isBuffered)
+    return 0.0;
+  double size = node->bufferSize > 0 ? node->bufferSize : 1.0;
+  return bufferUnits.inputCapacitance * size;
+}
+double bufferOutputResistance(const Node *node) {
+  if (!node || !node->isBuffered)
+    return 0.0;
+  double size = node->bufferSize > 0 ? node->bufferSize : 1.0;
+  return bufferUnits.outputResistance / size;
+}
+
+// Unit note (Phase 2): node resistances are in ohms and capacitances in
+// fF, so R*C products are in femtoseconds (1 ohm * 1 fF = 1e-15 s =
+// 1 fs). Delays elsewhere in the program are documented in ps, so every
+// R*C Elmore term is multiplied by kOhmFfToPs to express it in ps. (The
+// pre-Phase-2 model silently treated ohm*fF as ps.)
+const double kOhmFfToPs = 0.001;
+
+// Delay contribution of a buffer located AT `node` itself: intrinsic
+// delay + equalization trim (Node::bufferDelay, set by the sizing logic
+// in dme.hpp) + Rout driving the load below the buffer. Requires
+// node->capacitance (loadCap) to be current.
+double bufferDelayAt(Node *node) {
+  if (!node || !node->isBuffered)
+    return 0.0;
+  double below = max(0.0, node->capacitance - bufferInputCapacitance(node));
+  return bufferUnits.intrinsicDelay + node->bufferDelay +
+         bufferOutputResistance(node) * below * kOhmFfToPs;
+}
+
+// Elmore term of the wire segment from parent into `node`:
+// R_seg * (C_seg/2 + loadCap(node)). Requires loadCap current.
+double wireSegmentDelay(Node *node) {
+  if (!node)
+    return 0.0;
+  return node->segmentResistance *
+         (node->segmentCapacitance / 2.0 + node->capacitance) *
+         kOhmFfToPs;
+}
+
+// Bottom-up subtree delay: Node::subtreeDelay = Elmore delay from this
+// node (after its own buffer, if any) to the sinks below it, taking the
+// max over leaves. Leaves contribute their inherited cross-tier delay
+// (Phase 1). Requires segments assigned and loadCaps current; callers
+// refresh via depthFirstCapacitance + computeSubtreeDelay after merges.
+double computeSubtreeDelay(Node *node) {
+  if (!node)
+    return 0.0;
+  if (!node->leftChild && !node->rightChild) {
+    node->subtreeDelay = bufferDelayAt(node) + inheritedDelayBelow(node);
+    return node->subtreeDelay;
+  }
+  double best = 0.0;
+  if (node->leftChild) {
+    double cand =
+        wireSegmentDelay(node->leftChild) +
+        computeSubtreeDelay(node->leftChild);
+    best = max(best, cand);
+  }
+  if (node->rightChild) {
+    double cand =
+        wireSegmentDelay(node->rightChild) +
+        computeSubtreeDelay(node->rightChild);
+    best = max(best, cand);
+  }
+  node->subtreeDelay = bufferDelayAt(node) + best;
+  return node->subtreeDelay;
+}
+
+// Phase 3: dynamic-power estimation for a synthesized subtree.
+// Clock nets toggle every cycle (activity factor 1), so dynamic power
+// is P = C_switched * V^2 * f, where C_switched is the total load
+// capacitance driven by the subtree root (loadCap: sink caps + buffer
+// input caps + segment wire caps, from depthFirstCapacitance - callers
+// must refresh it first). Leakage/static power is not estimated: the
+// input format has no leakage parameters, and inventing one would be
+// false precision; buffer count is reported instead.
+struct PowerSummary {
+  double totalCapacitanceFf; // switched capacitance (fF)
+  double dynamicPowerW;      // watts at clockVoltage/clockFrequencyHz
+  int bufferCount;           // buffered nodes in the subtree
+  double wireLengthUm;       // sum of placed segment lengths (um)
+};
+
+PowerSummary computeSubtreePower(Node *root) {
+  PowerSummary summary;
+  summary.totalCapacitanceFf = 0.0;
+  summary.dynamicPowerW = 0.0;
+  summary.bufferCount = 0;
+  summary.wireLengthUm = 0.0;
+  if (!root)
+    return summary;
+  summary.totalCapacitanceFf = root->capacitance;
+  summary.dynamicPowerW = root->capacitance * 1e-15 * clockVoltage *
+                          clockVoltage * clockFrequencyHz;
+  std::vector<Node *> all;
+  collectAllNodes(root, all);
+  for (size_t i = 0; i < all.size(); ++i) {
+    if (all[i]->isBuffered)
+      summary.bufferCount++;
+    Node *n = all[i];
+    if ((n->leftChild && hasPhysicalLocation(n) &&
+         hasPhysicalLocation(n->leftChild)))
+      summary.wireLengthUm += abs(n->x - n->leftChild->x) +
+                              abs(n->y - n->leftChild->y);
+    if ((n->rightChild && hasPhysicalLocation(n) &&
+         hasPhysicalLocation(n->rightChild)))
+      summary.wireLengthUm += abs(n->x - n->rightChild->x) +
+                              abs(n->y - n->rightChild->y);
+  }
+  return summary;
+}
 
 double depthFirstCapacitance(Node *node) {
   if (!node)
     return 0.0; // Base case
 
   double nodeCapacitance = 0.0;
+  // Downstream load below this node: children's loadCaps plus the wire
+  // capacitance of each child segment.
+  if (node->leftChild)
+    nodeCapacitance += depthFirstCapacitance(node->leftChild) +
+                       node->leftChild->segmentCapacitance;
+  if (node->rightChild)
+    nodeCapacitance += depthFirstCapacitance(node->rightChild) +
+                       node->rightChild->segmentCapacitance;
 
-  // If the current node is a buffer input node, only add its capacitance
-  // FIX: a buffer drives the whole subtree. Previously the children's
-  // capacitance was dropped entirely and node->capacitance (which this
-  // function is about to overwrite) was read as the load.
-  if (node->isBuffered) {
-    if (node->leftChild)
-      nodeCapacitance += depthFirstCapacitance(node->leftChild);
-    if (node->rightChild)
-      nodeCapacitance += depthFirstCapacitance(node->rightChild);
-    nodeCapacitance += bufferUnits.inputCapacitance;
-  } else {
-    // Calculate total capacitance for non-leaf nodes recursively
-    if (node->leftChild)
-      nodeCapacitance += depthFirstCapacitance(node->leftChild);
-    if (node->rightChild)
-      nodeCapacitance += depthFirstCapacitance(node->rightChild);
-
-    // Add capacitance of the current node (for leaf nodes, sum the capacitances
-    // of all sinks in the node)
-    if (!node->leftChild && !node->rightChild) {
-      for (const auto &sink : node->sinks) {
-        nodeCapacitance += sink.inputCapacitance;
-      }
-    }
+  // Leaf sinks contribute their input capacitances.
+  if (!node->leftChild && !node->rightChild) {
+    for (const auto &sink : node->sinks)
+      nodeCapacitance += sink.inputCapacitance;
   }
-  node->capacitance =
-      nodeCapacitance; // Store the calculated capacitance at the current node
-
+  // A buffer at this node presents its (sized) input capacitance upstream.
+  nodeCapacitance += bufferInputCapacitance(node);
+  node->capacitance = nodeCapacitance; // loadCap(node)
   return nodeCapacitance;
 }
 
-void depthFirstDelay(Node *node, double accumulatedResistance) {
+// Phase 2: standard path-sum Elmore delay, top-down from the subtree
+// root. delay(node) = delay(parent) + wireSegmentDelay(node) +
+// bufferDelayAt(node), accumulated along the path; the value stored in
+// elmoreDelay additionally includes the cross-tier delay inherited from
+// MIV leaves at/below the node (inheritedDelayBelow, max) so that
+// main's per-tier segment bookkeeping (elmoreDelay - inherited at a
+// leaf) telescopes across tiers exactly as in Phase 1. Requires segment
+// electricals (assignChildSegment) and loadCaps (depthFirstCapacitance)
+// to be current. The old signature's accumulatedResistance parameter is
+// gone: segment resistances now live on the child nodes themselves.
+void depthFirstDelay(Node *node, double accumulatedDelay = 0.0) {
   if (!node)
     return; // Base case: node is null
 
-  // Calculate the total resistance from the root to this node
-  double totalResistance = accumulatedResistance + node->resistance;
-  double delay = 0.0; // Initialize delay calculation variable
+  double pathDelay = accumulatedDelay + wireSegmentDelay(node) +
+                     bufferDelayAt(node);
+  node->elmoreDelay = pathDelay + inheritedDelayBelow(node);
 
-  // If the node is buffered, add the buffer delay to the node's delay
-  // calculation
-  if (node->isBuffered) {
-    // FIX: prefer an explicitly computed equalization delay (set by
-    // ZeroSkewMerge). Previously node->bufferDelay was written but never
-    // read, so inserted buffers had no effect on computed delays.
-    delay = (node->bufferDelay > 0.0) ? node->bufferDelay
-                                      : bufferUnits.intrinsicDelay;
-  }
-
-  // For leaf nodes, calculate delay directly
-  if (!node->leftChild && !node->rightChild) {
-    node->elmoreDelay = totalResistance * node->capacitance + delay;
-  } else {
-    // For internal nodes, delay is calculated based on the subtree capacitance
-    double subtreeCapacitance = node->capacitance;
-    node->elmoreDelay = totalResistance * subtreeCapacitance + delay;
-  }
-  // Recursively calculate delay for child nodes, passing the total accumulated
-  // resistance to each child
   if (node->leftChild)
-    depthFirstDelay(node->leftChild, totalResistance);
+    depthFirstDelay(node->leftChild, pathDelay);
   if (node->rightChild)
-    depthFirstDelay(node->rightChild, totalResistance);
+    depthFirstDelay(node->rightChild, pathDelay);
 }
 
-// Function to calculate hierarchical delay for the entire tree
+// Delay for a whole tree rooted at the clock source: the source output
+// resistance is the root segment resistance, then path-sum Elmore.
 void hierarchicalDelay(Node *node) {
+  if (!node)
+    return;
   depthFirstCapacitance(node);
-  depthFirstDelay(node, clockSource.outputResistance);
+  node->segmentResistance = clockSource.outputResistance;
+  node->segmentCapacitance = 0.0;
+  depthFirstDelay(node);
 }
 
 double getNodeCapacitance(Node *node, int id) {
@@ -461,7 +681,8 @@ void printTree(Node *node, int level = 0) {
        << " - Color: " << node->color
        << " - Total Capacitance: " << node->capacitance << " fF"
        << " - Elmore Delay: " << node->elmoreDelay
-       << " ps" << endl; // FIX: was labeled fs; structures.hpp documents ps
+       << " ps" << (node->isBuffered ? " (buffered)" : "")
+       << endl; // FIX: was labeled fs; structures.hpp documents ps
 
   // If the node is a leaf, also print its sinks.
   if (!node->leftChild && !node->rightChild) {
@@ -771,13 +992,82 @@ std::vector<Node *> createClusterSubtrees(Node *root) {
 
   std::vector<Node *> clusterRoots;
   for (const auto &cluster : clusters) {
-    if (cluster.first != -1) { // Ignore noise points (cluster ID -1)
-      Node *clusterRoot = createClusterSubtree(cluster.second);
-      clusterRoots.push_back(clusterRoot);
+    if (cluster.first == -1) {
+      // Noise group (-1): leaf sinks marked noise must still be
+      // synthesized (sink conservation) as their own subtree/MIV, like
+      // the demoted cluster-0 group. Only leaves are passed on -
+      // internal scaffold nodes also carry cluster_id -1 but hold no
+      // sinks. (Previously this group was skipped entirely, silently
+      // dropping noise sinks; unreachable with the old minPts=1.)
+      std::vector<Node *> leaves;
+      for (Node *n : cluster.second)
+        if (!n->leftChild && !n->rightChild)
+          leaves.push_back(n);
+      if (!leaves.empty())
+        clusterRoots.push_back(createClusterSubtree(leaves));
+      continue;
     }
+    Node *clusterRoot = createClusterSubtree(cluster.second);
+    clusterRoots.push_back(clusterRoot);
   }
 
   return clusterRoots;
+}
+
+// Phase 3: one cluster's sinks, for topology-bound enforcement in main.
+// Each group becomes one synthesized subtree and hence one MIV inserted
+// into the next tier, so the number of groups per tier IS the MIV count.
+struct SinkGroup {
+  int clusterId;
+  std::vector<Sink> sinks;
+  SinkGroup() : clusterId(-1) {}
+  SinkGroup(int id, const std::vector<Sink> &s)
+      : clusterId(id), sinks(s) {}
+};
+
+// Phase 3 (3D-MMM topology bound): merge closest cluster groups until
+// their count is within `limit` (MIVs per tier). limit <= 0 means
+// unlimited (no-op). Merging only unions sink lists - sink conservation
+// is preserved; the surviving group keeps the first group's cluster id.
+void enforceMivLimit(std::vector<SinkGroup> &groups, int limit) {
+  if (limit <= 0)
+    return;
+  auto centroid = [](const SinkGroup &g, double &cx, double &cy) {
+    cx = cy = 0.0;
+    if (g.sinks.empty())
+      return;
+    for (const auto &s : g.sinks) {
+      cx += s.x;
+      cy += s.y;
+    }
+    cx /= (double)g.sinks.size();
+    cy /= (double)g.sinks.size();
+  };
+  while (groups.size() > 1 && (int)groups.size() > limit) {
+    double bestDist = numeric_limits<double>::max();
+    size_t bestI = 0, bestJ = 1;
+    for (size_t i = 0; i < groups.size(); ++i) {
+      double xi, yi;
+      centroid(groups[i], xi, yi);
+      for (size_t j = i + 1; j < groups.size(); ++j) {
+        double xj, yj;
+        centroid(groups[j], xj, yj);
+        double d = abs(xi - xj) + abs(yi - yj);
+        if (d < bestDist) {
+          bestDist = d;
+          bestI = i;
+          bestJ = j;
+        }
+      }
+    }
+    cout << "MIV bound: merging clusters " << groups[bestI].clusterId
+         << " and " << groups[bestJ].clusterId << " (" << groups.size()
+         << " -> " << groups.size() - 1 << " MIVs this tier)" << endl;
+    groups[bestI].sinks.insert(groups[bestI].sinks.end(),
+                               groups[bestJ].sinks.begin(),
+                               groups[bestJ].sinks.end());
+    groups.erase(groups.begin() + bestJ);
+  }
 }
 
 // Function to convert a vector of nodes to a vector of sinks

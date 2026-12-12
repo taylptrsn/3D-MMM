@@ -239,6 +239,45 @@ void placeMergePointsOnAncestors(Node *root, Node *node1, Node *node2,
   }
 }
 
+// Phase 2 buffer sizing/placement. Inserts a buffer at the root of the
+// early-arrival subtree (delays only that subtree - the old code buffered
+// the common parent, delaying both sides equally) sized from a discrete
+// library derived from the input buffer operating point: size s has
+// Rout = Rout0/s, Cin = Cin0*s, intrinsic delay unchanged. Delay a size-s
+// buffer inherently provides against downstream load Cdown is
+// intrinsic + Rout(s)*Cdown; we pick the smallest size whose inherent
+// delay does not exceed the required equalization delay and store the
+// remainder as an exact trim (Node::bufferDelay). If even the largest
+// size overshoots, buffering cannot equalize this merge - return false
+// and let the caller fall back to wire extension. Returns true on insert.
+bool tryInsertSizedBuffer(Node *earlyChild, double requiredDelay,
+                          double downstreamCap) {
+  if (!earlyChild || requiredDelay <= 0.0 || downstreamCap < 0.0 ||
+      !std::isfinite(requiredDelay) || !std::isfinite(downstreamCap))
+    return false;
+  static const double kSizes[] = {1, 2, 4, 8, 16, 32, 64};
+  for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); ++i) {
+    double size = kSizes[i];
+    double achievable = bufferUnits.intrinsicDelay +
+                        (bufferUnits.outputResistance / size) * downstreamCap *
+                            kOhmFfToPs; // ohm*fF -> ps
+    if (achievable <= requiredDelay) {
+      earlyChild->isBuffered = true;
+      earlyChild->bufferSize = size;
+      earlyChild->bufferDelay = requiredDelay - achievable; // trim (ps)
+      cout << "Buffer inserted on early subtree root " << earlyChild->id
+           << ": size " << size << "x, inherent delay " << achievable
+           << " ps + trim " << earlyChild->bufferDelay
+           << " ps (required " << requiredDelay << " ps)" << endl;
+      return true;
+    }
+  }
+  cout << "No buffer size can equalize: even 64x inherent delay exceeds "
+       << "required " << requiredDelay << " ps; using wire extension instead."
+       << endl;
+  return false;
+}
+
 double ZeroSkewMerge(Node *root, int id1, int id2) {
   // Use global variables for resistance and capacitance per unit length
   const double resistancePerUnitLength = wireUnits.resistance;
@@ -257,8 +296,16 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
   //    getNodeDelay(root, parent->id) - getNodeDelay(root, id1);
   // double delaySegment2 =
   //    getNodeDelay(root, parent->id) - getNodeDelay(root, id2);
-  double delaySegment1 = getNodeDelay(root, id1);
-  double delaySegment2 = getNodeDelay(root, id2);
+  // Phase 2: segment delays are the subtree-root-to-sink Elmore delays
+  // (Node::subtreeDelay, maintained by zeroSkewTree's refresh passes),
+  // not clock-to-node values. This is the quantity the tapping-point
+  // equation equalizes. The equation below is the standard ZSM form in
+  // consistent units (ohm, fF, fs): subtreeDelay is in ps, so convert
+  // x1000 to fs for the formula; buffer sizing below works in ps.
+  double delaySegment1 = node1->subtreeDelay * 1000.0; // ps -> fs
+  double delaySegment2 = node2->subtreeDelay * 1000.0; // ps -> fs
+  double delayDifferencePs =
+      abs(node1->subtreeDelay - node2->subtreeDelay);
   // cout << delaySegment1 << endl;
   // cout << delaySegment2 << endl;
   double capacitanceSegment1 = getNodeCapacitance(root, id1);
@@ -278,6 +325,17 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
   cout << "x2: " << x2 << endl;
   cout << "y2: " << y2 << endl;
   cout << endl;
+  // Degenerate geometry guard: coincident child roots (or an unknown
+  // location, reported as -1) would make the tapping equation divide
+  // by zero (lengthOfWire in both numerator and denominator) and
+  // produce NaN merging points. Place the parent at child 1 instead.
+  if (lengthOfWire <= 0) {
+    cout << "Warning: zero/unknown length between merging subtrees; "
+            "placing parent at child 1." << endl;
+    std::vector<Point> mp{Point(x1, y1)};
+    placeMergePointsOnAncestors(root, node1, node2, mp);
+    return 0.0;
+  }
   // Calculate the initial merging point x
   double numerator =
       (delaySegment2 - delaySegment1) +
@@ -287,6 +345,16 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
                        (capacitancePerUnitLength * lengthOfWire +
                         capacitanceSegment1 + capacitanceSegment2);
   double mergingPointX = numerator / denominator;
+  if (!std::isfinite(mergingPointX)) {
+    // Defensive: with validated inputs (wire R/C > 0, length > 0 above)
+    // the denominator is positive, but never propagate NaN/inf into
+    // ceil/floor distance computations (UB on cast).
+    cout << "Warning: non-finite merging point; using subtree midpoint."
+         << endl;
+    std::vector<Point> mp{fallbackMergePoint(x1, y1, x2, y2)};
+    placeMergePointsOnAncestors(root, node1, node2, mp);
+    return lengthOfWire / 2.0;
+  }
 
   // Assign distances based on which sink should be closer
   if (delaySegment2 > delaySegment1) {
@@ -344,20 +412,89 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
       cout << "(" << point.x << ", " << point.y << ")\n";
     }
 
-    // test
-    std::vector<Point> solutions(solutions1.begin(), solutions1.end());
-    // Append elements from the second vector to the new vector
-    solutions = filterPoints(solutions, 1.5);
-    solutions.insert(solutions.end(), solutions2.begin(), solutions2.end());
-    // FIX: if filtering removed every candidate, the old code handed an empty
-    // list to linear_planar_dme() (UB) or left merge points unassigned.
-    if (solutions.empty()) {
-      cout << "Warning: no valid merging points in range; using subtree midpoint."
-           << endl;
-      solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
+    // Phase 2 placement: realized segment lengths must match the tapping
+    // distances the ZSM equation solved for, or segment Elmore delays
+    // won't equalize. Best realization: a point on an L-shaped Manhattan
+    // path between the child roots, at Manhattan distance sink1_distance
+    // from child 1 (hence sink2_distance from child 2, up to rounding),
+    // with total parent->children wirelength exactly lengthOfWire.
+    // (Previously the DME center of pooled cardinal candidates was used,
+    // which generally realizes neither distance.) Fall back to the
+    // closest cardinal-candidate pair, then to pooled DME, when the
+    // path point is unavailable/out of bounds.
+    std::vector<Point> filtered1 = filterPoints(solutions1, 1.5);
+    vector<Point> mergingPoints;
+    bool placedByTapping = false;
+    {
+      int adx = (int)abs(x2 - x1), ady = (int)abs(y2 - y1);
+      int d1 = max(0, min(sink1_distance, lengthOfWire));
+      int sx = (x2 > x1) ? 1 : (x2 < x1 ? -1 : 0);
+      int sy = (y2 > y1) ? 1 : (y2 < y1 ? -1 : 0);
+      // Horizontal-first L path: (x1,y1) -> (x2,y1) -> (x2,y2)
+      Point horizFirst = (d1 <= adx)
+                             ? Point(x1 + sx * d1, y1)
+                             : Point(x2, y1 + sy * (d1 - adx));
+      // Vertical-first L path: (x1,y1) -> (x1,y2) -> (x2,y2)
+      Point vertFirst = (d1 <= ady)
+                            ? Point(x1, y1 + sy * d1)
+                            : Point(x1 + sx * (d1 - ady), y2);
+      Point chosen = pointInBounds(horizFirst) ? horizFirst : vertFirst;
+      // Phase 3 look-ahead: stash the alternate L-path corner on the
+      // parent node. Both corners realize the same child distances
+      // (hence identical segment electricals/subtreeDelay), but they
+      // differ in distance to the sibling subtree - the parent merge
+      // will choose the corner minimizing that distance (wirelength).
+      // Caveat: placeMergePointsOnAncestors may nudge the chosen point
+      // by a few units to avoid a leaf coordinate, which breaks the
+      // exact-distance invariance slightly (accepted; look-ahead
+      // refinement is Phase 3+ territory).
+      parent->hasAltPlacement = false;
+      {
+        Point alt =
+            (chosen.x == horizFirst.x && chosen.y == horizFirst.y)
+                ? vertFirst
+                : horizFirst;
+        if (pointInBounds(alt) &&
+            (alt.x != chosen.x || alt.y != chosen.y)) {
+          parent->hasAltPlacement = true;
+          parent->altX = (int)alt.x;
+          parent->altY = (int)alt.y;
+        }
+      }
+      if (pointInBounds(chosen)) {
+        std::vector<Point> single{chosen};
+        mergingPoints = linear_planar_dme(single);
+        placedByTapping = true;
+      }
     }
-    // Call linear_planar_dme and get all merging points
-    vector<Point> mergingPoints = linear_planar_dme(solutions);
+    if (!placedByTapping && !filtered1.empty() && !solutions2.empty()) {
+      double bestGap = numeric_limits<double>::max();
+      Point chosen = filtered1.front();
+      for (const Point &p1 : filtered1)
+        for (const Point &p2 : solutions2) {
+          double gap = abs(p1.x - p2.x) + abs(p1.y - p2.y);
+          if (gap < bestGap) {
+            bestGap = gap;
+            chosen = p1;
+          }
+        }
+      std::vector<Point> single{chosen};
+      mergingPoints = linear_planar_dme(single);
+      placedByTapping = true;
+    }
+    if (!placedByTapping) {
+      std::vector<Point> solutions(solutions1.begin(), solutions1.end());
+      solutions = filterPoints(solutions, 1.5);
+      solutions.insert(solutions.end(), solutions2.begin(), solutions2.end());
+      // FIX: if filtering removed every candidate, the old code handed an
+      // empty list to linear_planar_dme() (UB) or left points unassigned.
+      if (solutions.empty()) {
+        cout << "Warning: no valid merging points in range; using subtree midpoint."
+             << endl;
+        solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
+      }
+      mergingPoints = linear_planar_dme(solutions);
+    }
 
     // FIX: deduplicated (was identical to the two copies in the extension
     // branches); now a single helper with an LCA null check.
@@ -374,9 +511,13 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
       // For x > 1, tapping point exactly on subtree 2
       cout << "Tapping point out of range( > 1), extending from Subtree 2"
            << endl;
-      lPrime = (sqrt(pow(resistancePerUnitLength * capacitanceSegment1, 2) +
+      // max(0,...) guards sqrt against a negative argument when the
+      // delay-difference sign opposes the extension direction (which
+      // the tapping equation alone does not guarantee) - sqrt(<0) is
+      // NaN and round(NaN) cast to int is UB.
+      lPrime = (sqrt(max(0.0, pow(resistancePerUnitLength * capacitanceSegment1, 2) +
                      2 * resistancePerUnitLength * capacitancePerUnitLength *
-                         (delaySegment2 - delaySegment1)) -
+                         (delaySegment2 - delaySegment1))) -
                 resistancePerUnitLength * capacitanceSegment1) /
                (resistancePerUnitLength * capacitancePerUnitLength);
       extension = round(lPrime);
@@ -387,30 +528,18 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         cout << "Adding buffer at merging point due to extended length: "
              << totalLength << " (original: " << lengthOfWire << ")" << endl;
 
-        // Calculate required buffer delay to equalize delays
-        double requiredBufferDelay = delayDifference;
-        // Update parent node to include buffer
-        // FIX: isBuffered used to stay commented out and bufferDelay was
-        // never read by depthFirstDelay(), so the buffer was dead code: the
-        // log claimed a buffer was added but the tree silently lost its
-        // zero-skew guarantee at this merge. Both are now wired in.
-        parent->isBuffered = true;
-        parent->bufferDelay = requiredBufferDelay;
-        parent->resistance = bufferUnits.outputResistance;
-        // FIX: removed the 'parent->capacitance = bufferUnits.inputCapacitance;'
-        // overwrite here; depthFirstCapacitance() now models the buffer load
-        // (buffer input cap + the subtree it drives) in one place.
-        //  Add buffer delay to the path
-        // parent->elmoreDelay = requiredBufferDelay;
-        // parent->elmoreDelay += bufferUnits.intrinsicDelay;
-        //  Recalculate delays considering buffer
-        // delaySegment1 = getNodeDelay(root, parent->id);
-        // delaySegment2 = getNodeDelay(root, parent->id);
-        extension = 0;
-        lPrime = lengthOfWire;
-        cout << "Buffer with delay " << requiredBufferDelay
-             << "ps inserted at merging point, length will not be extended"  // FIX: units (ps, per structures.hpp)
-             << endl;
+        // Phase 2: buffer the early-arrival subtree only, sized to the
+        // required equalization delay (see tryInsertSizedBuffer). If no
+        // size can equalize without overshoot, fall through to wire
+        // extension below instead of inserting a harmful buffer.
+        double requiredBufferDelay = delayDifferencePs;
+        Node *earlyChild =
+            (delaySegment1 < delaySegment2) ? node1 : node2;
+        double earlyCap = getNodeCapacitance(root, earlyChild->id);
+        if (tryInsertSizedBuffer(earlyChild, requiredBufferDelay, earlyCap)) {
+          extension = 0;
+          lPrime = lengthOfWire;
+        }
       }
       cout << "lPrime rounded = " << round(lPrime) << endl;
       cout << "Extending L from " << lengthOfWire << " to "
@@ -422,25 +551,40 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         cout << "(" << point.x << ", " << point.y << ")\n";
       }
       cout << endl;
-      // FIX: same empty-candidate guard as the in-range branch.
-      if (solutions.empty()) {
-        cout << "Warning: no valid merging points while extending; using subtree midpoint."
-             << endl;
-        solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
-      }
       cout << "Valid solution(s) rooted at subtree 2 are:\n";
+      std::vector<Point> validPoints;
       for (const Point &point : points) {
         if (point.x == x2 && point.x >= 0 && point.y >= 0 &&
             point.x <= layout.width && point.y <= layout.height) {
-          // if (point.x == x2 && point.x >= 0 && point.y >= 0) {
+          validPoints.push_back(point);
           solutions.push_back(point);
         }
       }
       for (const Point &point : solutions) {
         cout << "(" << point.x << ", " << point.y << ")\n";
       }
-      // Call linear_planar_dme and get all merging points
-      vector<Point> mergingPoints = linear_planar_dme(solutions);
+      // Phase 2 placement: candidates are at exactly extension+length
+      // from subtree 2 by construction; pick the one closest to subtree
+      // 1 so the realized segment lengths match the extension equation.
+      vector<Point> mergingPoints;
+      if (!validPoints.empty()) {
+        Point chosen = validPoints.front();
+        double bestGap = numeric_limits<double>::max();
+        for (const Point &p : validPoints) {
+          double gap = abs(p.x - x1) + abs(p.y - y1);
+          if (gap < bestGap) {
+            bestGap = gap;
+            chosen = p;
+          }
+        }
+        std::vector<Point> single{chosen};
+        mergingPoints = linear_planar_dme(single);
+      } else {
+        cout << "Warning: no valid merging points while extending; using subtree midpoint."
+             << endl;
+        solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
+        mergingPoints = linear_planar_dme(solutions);
+      }
 
       // FIX: deduplicated; see helper above.
       placeMergePointsOnAncestors(root, node1, node2, mergingPoints);
@@ -452,9 +596,10 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
       // For x < 0, tapping point on root of subtree 1
       cout << "Tapping point out of range( < 0), extending from Subtree 1"
            << endl;
-      lPrime = (sqrt(pow(resistancePerUnitLength * capacitanceSegment2, 2) +
+      // max(0,...): see the subtree-2 extension branch above.
+      lPrime = (sqrt(max(0.0, pow(resistancePerUnitLength * capacitanceSegment2, 2) +
                      2 * resistancePerUnitLength * capacitancePerUnitLength *
-                         (delaySegment1 - delaySegment2)) -
+                         (delaySegment1 - delaySegment2))) -
                 resistancePerUnitLength * capacitanceSegment2) /
                (resistancePerUnitLength * capacitancePerUnitLength);
       extension = round(lPrime);
@@ -465,30 +610,18 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         cout << "Adding buffer at merging point due to extended length: "
              << totalLength << " (original: " << lengthOfWire << ")" << endl;
 
-        // Calculate required buffer delay to equalize delays
-        double requiredBufferDelay = delayDifference;
-        // Update parent node to include buffer
-        // FIX: isBuffered used to stay commented out and bufferDelay was
-        // never read by depthFirstDelay(), so the buffer was dead code: the
-        // log claimed a buffer was added but the tree silently lost its
-        // zero-skew guarantee at this merge. Both are now wired in.
-        parent->isBuffered = true;
-        parent->bufferDelay = requiredBufferDelay;
-        parent->resistance = bufferUnits.outputResistance;
-        // FIX: removed the 'parent->capacitance = bufferUnits.inputCapacitance;'
-        // overwrite here; depthFirstCapacitance() now models the buffer load
-        // (buffer input cap + the subtree it drives) in one place.
-        //  Add buffer delay to the path
-        // parent->elmoreDelay = requiredBufferDelay;
-        // parent->elmoreDelay += bufferUnits.intrinsicDelay;
-        // Recalculate delays considering buffer
-        // delaySegment1 = getNodeDelay(root, parent->id);
-        // delaySegment2 = getNodeDelay(root, parent->id);
-        extension = 0;
-        lPrime = lengthOfWire;
-        cout << "Buffer with delay " << requiredBufferDelay
-             << "ps inserted at merging point, length will not be extended"  // FIX: units (ps, per structures.hpp)
-             << endl;
+        // Phase 2: buffer the early-arrival subtree only, sized to the
+        // required equalization delay (see tryInsertSizedBuffer). If no
+        // size can equalize without overshoot, fall through to wire
+        // extension below instead of inserting a harmful buffer.
+        double requiredBufferDelay = delayDifferencePs;
+        Node *earlyChild =
+            (delaySegment1 < delaySegment2) ? node1 : node2;
+        double earlyCap = getNodeCapacitance(root, earlyChild->id);
+        if (tryInsertSizedBuffer(earlyChild, requiredBufferDelay, earlyCap)) {
+          extension = 0;
+          lPrime = lengthOfWire;
+        }
       }
       cout << "lPrime rounded = " << round(lPrime) << endl;
       cout << "L from " << lengthOfWire << " to " << extension + lengthOfWire
@@ -500,17 +633,12 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         cout << "(" << point.x << ", " << point.y << ")\n";
       }
       cout << endl;
-      // FIX: same empty-candidate guard as the in-range branch.
-      if (solutions.empty()) {
-        cout << "Warning: no valid merging points while extending; using subtree midpoint."
-             << endl;
-        solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
-      }
       cout << "Valid solution(s) rooted at subtree 1 are:\n";
+      std::vector<Point> validPoints;
       for (const Point &point : points) {
         if (point.x == x1 && point.x >= 0 && point.y >= 0 &&
             point.x <= layout.width && point.y <= layout.height) {
-          // if (point.x == x1 && point.x >= 0 && point.y >= 0) {
+          validPoints.push_back(point);
           solutions.push_back(point);
         }
       }
@@ -518,8 +646,26 @@ double ZeroSkewMerge(Node *root, int id1, int id2) {
         cout << "(" << point.x << ", " << point.y << ")\n";
       }
 
-      // Call linear_planar_dme and get all merging points
-      vector<Point> mergingPoints = linear_planar_dme(solutions);
+      // Phase 2 placement: see the subtree-2 extension branch above.
+      vector<Point> mergingPoints;
+      if (!validPoints.empty()) {
+        Point chosen = validPoints.front();
+        double bestGap = numeric_limits<double>::max();
+        for (const Point &p : validPoints) {
+          double gap = abs(p.x - x2) + abs(p.y - y2);
+          if (gap < bestGap) {
+            bestGap = gap;
+            chosen = p;
+          }
+        }
+        std::vector<Point> single{chosen};
+        mergingPoints = linear_planar_dme(single);
+      } else {
+        cout << "Warning: no valid merging points while extending; using subtree midpoint."
+             << endl;
+        solutions.push_back(fallbackMergePoint(x1, y1, x2, y2));
+        mergingPoints = linear_planar_dme(solutions);
+      }
 
       // FIX: deduplicated; see helper above.
       placeMergePointsOnAncestors(root, node1, node2, mergingPoints);
@@ -539,8 +685,59 @@ Node *zeroSkewTree(Node *root) {
 
   if (hasPhysicalLocation(root->leftChild) &&
       hasPhysicalLocation(root->rightChild)) {
+    // Phase 3 look-ahead (M3D-ZSTLA style): each child may carry an
+    // alternate L-path corner for its merging point, deferred from the
+    // child's own merge. Both corners realize identical distances to
+    // the child's children (identical segment terms and subtreeDelay),
+    // so choosing here only affects this merge's parent->child segment
+    // lengths. Pick, per child, the corner minimizing Manhattan
+    // distance to the sibling subtree root - that distance is exactly
+    // this merge's wirelength contribution (parent point lies on the
+    // L-path), so this greedily minimizes total wirelength one level
+    // up. Decisions use a snapshot of both locations, then apply.
+    {
+      Node *L = root->leftChild, *R = root->rightChild;
+      int lx = L->x, ly = L->y, rx = R->x, ry = R->y;
+      bool moveL =
+          L->hasAltPlacement &&
+          (abs(L->altX - rx) + abs(L->altY - ry) < abs(lx - rx) + abs(ly - ry));
+      bool moveR =
+          R->hasAltPlacement &&
+          (abs(R->altX - lx) + abs(R->altY - ly) < abs(rx - lx) + abs(ry - ly));
+      if (moveL) {
+        cout << "Look-ahead: moving node " << L->id << " merging point ("
+             << L->x << "," << L->y << ") -> (" << L->altX << "," << L->altY
+             << ") to shorten parent segment" << endl;
+        L->x = L->altX;
+        L->y = L->altY;
+      }
+      if (moveR) {
+        cout << "Look-ahead: moving node " << R->id << " merging point ("
+             << R->x << "," << R->y << ") -> (" << R->altX << "," << R->altY
+             << ") to shorten parent segment" << endl;
+        R->x = R->altX;
+        R->y = R->altY;
+      }
+      L->hasAltPlacement = false;
+      R->hasAltPlacement = false;
+    }
+    // Phase 2: refresh loadCaps and subtree delays before merging so
+    // ZeroSkewMerge compares current root-to-sink segment delays
+    // (including buffers inserted by lower merges and cross-tier MIV
+    // delays). Refreshing after every merge cascaded under the pre-
+    // Phase-2 delay model (~1e11 ps on benchmark15); with segment
+    // Elmore terms and sized buffers (a buffer's inherent delay never
+    // exceeds the difference it equalizes) it is stable.
+    depthFirstCapacitance(root);
+    computeSubtreeDelay(root);
     ZeroSkewMerge(root, root->leftChild->id, root->rightChild->id);
     ZeroSkewMerges++;
+    // Both endpoints are now located: assign this merge's segment
+    // electricals, then refresh this subtree's caps/delays for ancestors.
+    assignChildSegment(root, root->leftChild);
+    assignChildSegment(root, root->rightChild);
+    depthFirstCapacitance(root);
+    computeSubtreeDelay(root);
     cout << "Merged At: (" << root->x << ", " << root->y << ")" << endl;
     cout << "ZeroSkewMerges: " << ZeroSkewMerges << endl;
   }

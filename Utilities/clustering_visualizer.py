@@ -1,3 +1,10 @@
+"""Plot DBSCAN clustering results (dbscan_results_z_*.csv) per tier.
+
+Usage: python clustering_visualizer.py [subdir] [interactive] [dpi]
+  subdir       directory holding the CSV files (default: prompted / '.')
+  interactive  true/false (default: prompted)
+  dpi          PNG resolution for saved plots (default: 100, matplotlib's)
+"""
 import pandas as pd
 import matplotlib.pyplot as plt
 import numpy as np
@@ -12,7 +19,8 @@ def read_csv_data(file_path):
     return df
 
 
-def plot_clusters(df, interactive=False, output_filename='output_plot.png'):
+def plot_clusters(df, interactive=False, output_filename='output_plot.png',
+                  dpi=100):
     unique_clusters = df['cluster'].unique()
     color_map = plt.cm.get_cmap('tab20')
     colors = color_map(np.linspace(0, 1, len(unique_clusters)))
@@ -44,7 +52,7 @@ def plot_clusters(df, interactive=False, output_filename='output_plot.png'):
         plt.pause(0.001)
         input('Press Enter to continue...')
     else:
-        plt.savefig(output_filename,
+        plt.savefig(output_filename, dpi=dpi,
                     bbox_inches='tight')  # Save with the new filename
         # plt.show() <- Remove this line to prevent opening the plot in non-interactive mode.
         plt.close(
@@ -59,10 +67,22 @@ def get_csv_files(subdir):
 if __name__ == "__main__":
     subdir = '.'
     interactive = False
+    dpi = 100
     if len(sys.argv) > 1:
         subdir = sys.argv[1]
         if len(sys.argv) > 2:
             interactive = sys.argv[2].lower() == 'true'
+        if len(sys.argv) > 3:
+            try:
+                dpi = int(sys.argv[3])
+            except ValueError:
+                print(f"Invalid dpi '{sys.argv[3]}' "
+                      "(expected a positive integer)")
+                sys.exit(2)
+            if dpi <= 0:
+                print(f"Invalid dpi '{sys.argv[3]}' "
+                      "(expected a positive integer)")
+                sys.exit(2)
     else:
         subdir_input = input(
             "Enter subdirectory name (or press Enter for current dir): "
@@ -83,5 +103,5 @@ if __name__ == "__main__":
         output_filename = os.path.join(os.path.dirname(file_path),
                                        f"{base_filename}_output_plot.png")
         plot_clusters(df, interactive,
-                      output_filename)  # Pass the output filename
+                      output_filename, dpi=dpi)  # Pass the output filename
     print("Plots processed successfully.")

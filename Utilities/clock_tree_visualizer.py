@@ -1,3 +1,18 @@
+"""Visualize exported zero-skew trees (zeroskew_points_and_lines_z_*.txt).
+
+Geometry note: the C++ exporter stores only endpoint pairs -- ``P x y``
+points and ``L x1 y1 x2 y2`` direct segments between parent/child tree
+nodes. The C++ wirelength sums Manhattan distances over that tree
+topology. This script's Manhattan rendering inserts a display bend at
+``(x1, y2)`` purely to draw orthogonal-looking routes; the bend is
+schematic, so use the numeric wirelength from the C++ log rather than
+measuring lengths off the rendered L-shaped paths.
+
+Usage: python clock_tree_visualizer.py [subdir] [interactive] [dpi]
+  subdir       subdirectory of MIV/ holding the export files
+  interactive  true/false (default: prompted)
+  dpi          PNG resolution (default: 500; use e.g. 130 for batch renders)
+"""
 import matplotlib.pyplot as plt
 import itertools
 import os
@@ -50,14 +65,16 @@ def plot_points_and_lines_manhattan(points,
         # Plot leaf/sink points in gray color
     for (x, y) in leaf_points:
         ax.plot(x, y, 'o', color='gray')  # Gray dot for each leaf node
-        # Plot MIV nodes in red
+    # Plot MIV nodes in red
     for (x, y) in miv_points:
         ax.plot(x, y, 'o', color='red')  # Red dot for each MIV node
-        ax.set_xlabel('X')
-        ax.set_ylabel('Y')
-        ax.set_title('Zero Skew Tree Visualization with Manhattan Routing')
-        plt.grid(True)
-        plt.tight_layout()  # Arrange subplots neatly
+    # Axes decoration is set ONCE, after the loops (it previously sat
+    # inside the MIV loop, so trees without MIV points got no labels).
+    ax.set_xlabel('X')
+    ax.set_ylabel('Y')
+    ax.set_title('Zero Skew Tree Visualization with Manhattan Routing')
+    plt.grid(True)
+    plt.tight_layout()  # Arrange subplots neatly
     if interactive:
         plt.show()  # Show the plot interactively if the toggle is set
     return fig
@@ -82,11 +99,12 @@ def plot_points_and_lines_direct(points,
     # Plot MIV nodes in red
     for (x, y) in miv_points:
         ax.plot(x, y, 'o', color='red')  # Red dot for each MIV node
-        ax.set_xlabel('X')
-        ax.set_ylabel('Y')
-        ax.set_title('Zero Skew Tree Visualization with Direct Lines')
-        plt.grid(True)
-        plt.tight_layout()  # Arrange subplots neatly
+    # Axes decoration is set ONCE, after the loops (see manhattan variant).
+    ax.set_xlabel('X')
+    ax.set_ylabel('Y')
+    ax.set_title('Zero Skew Tree Visualization with Direct Lines')
+    plt.grid(True)
+    plt.tight_layout()  # Arrange subplots neatly
     if interactive:
         plt.show()  # Show the plot interactively if the toggle is set
     return fig
@@ -105,12 +123,24 @@ def get_z_level_files(miv_dir='MIV', subdir=None):
     return sorted(files)
 
 
-def save_plot(fig, filename):
-    fig.savefig(filename, dpi=500)
+def save_plot(fig, filename, dpi=500):
+    fig.savefig(filename, dpi=dpi)
     plt.close(fig)
 
 
 if __name__ == "__main__":
+    # Optional dpi (argv[3]): 500 keeps the historical high-res default;
+    # batch/contact-sheet renders typically pass a lower value (e.g. 130).
+    dpi = 500
+    if len(sys.argv) > 3:
+        try:
+            dpi = int(sys.argv[3])
+        except ValueError:
+            print(f"Invalid dpi '{sys.argv[3]}' (expected a positive integer)")
+            sys.exit(2)
+        if dpi <= 0:
+            print(f"Invalid dpi '{sys.argv[3]}' (expected a positive integer)")
+            sys.exit(2)
     # Check if command line arguments are provided
     if len(sys.argv) > 2:
         subdir = sys.argv[1]
@@ -142,14 +172,14 @@ if __name__ == "__main__":
             points, lines, leaf_points, miv_points, current_color, interactive)
         manhattan_output_file = os.path.join(
             output_directory, f"{subdir}_manhattan_{base_filename}.png")
-        save_plot(manhattan_fig, manhattan_output_file)
+        save_plot(manhattan_fig, manhattan_output_file, dpi=dpi)
         # Direct lines - remove the plt.figure() call here
         direct_fig = plot_points_and_lines_direct(points, lines, leaf_points,
                                                   miv_points, current_color,
                                                   interactive)
         direct_output_file = os.path.join(
             output_directory, f"{subdir}_direct_{base_filename}.png")
-        save_plot(direct_fig, direct_output_file)
+        save_plot(direct_fig, direct_output_file, dpi=dpi)
 
         if interactive:
             plt.show()

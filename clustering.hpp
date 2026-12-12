@@ -141,12 +141,13 @@ void outputDBSCANResults(const std::vector<Point> &points, int z,
     uniquePoints.insert(point);
   }
 
-  // Write unique points to the file
+  // Write unique points to the file. All points are written (including
+  // demoted cluster 0 and noise -1) so the clustering visuals account
+  // for every sink; previously only clusterId > 0 was written and
+  // demoted/noise sinks silently vanished from the CSVs.
   for (const auto &point : uniquePoints) {
-    if (point.clusterId > 0) { // Only include points that are part of a cluster
-      file << point.x << "," << point.y << "," << point.clusterId << "," << z
-           << std::endl;
-    }
+    file << point.x << "," << point.y << "," << point.clusterId << "," << z
+         << std::endl;
   }
 
   file.close();
@@ -171,7 +172,8 @@ void assignClusterIdsToLeafNodes(Node *node, const std::vector<Point> &points) {
   assignClusterIdsToLeafNodes(node->rightChild, points);
 }
 
-void runDBSCANAndAssignClusters(Node *root, double eps, int minPts, int bound) {
+void runDBSCANAndAssignClusters(Node *root, double eps, int minPts, int bound,
+                                const std::string &outDir = "") {
   std::vector<Sink> sinks;
   extractSinks(root, sinks);
 
@@ -185,5 +187,6 @@ void runDBSCANAndAssignClusters(Node *root, double eps, int minPts, int bound) {
 
   assignClusterIdsToLeafNodes(root, points);
   outputDBSCANResults(points, root->z,
-                      "dbscan_results_z_" + std::to_string(root->z) + ".csv");
+                      joinPath(outDir, "dbscan_results_z_" +
+                                           std::to_string(root->z) + ".csv"));
 }
